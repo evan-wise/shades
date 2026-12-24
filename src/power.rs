@@ -1,4 +1,4 @@
-//! Power and lock state, read straight from the kernel / procfs.
+//! When to animate: power and lock state, read straight from the kernel / procfs.
 //!
 //! AC state comes from `/sys/class/power_supply`. Instead of polling it, we
 //! subscribe to kernel uevents on a netlink socket (the same events udev
@@ -6,9 +6,61 @@
 //! should still re-check occasionally as a safety net; see `Watcher::open`.
 
 use std::fs;
-use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::Path;
+
+use nix::sys::socket::{
+    bind, recv, socket, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType,
+};
+
+/// What to do on battery power.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BatteryMode {
+    Run,
+    Throttle,
+    Pause,
+}
+
+/// Whether the animation is paused. Unplugging (in `BatteryMode::Pause`),
+/// plugging in and the user's toggle all set the same flag, so whichever
+/// happened last wins.
+pub struct Power {
+    battery: BatteryMode,
+    on_ac: bool,
+    paused: bool,
+}
+
+impl Power {
+    pub fn new(battery: BatteryMode, on_ac: bool) -> Self {
+        Power { battery, on_ac, paused: !on_ac && battery == BatteryMode::Pause }
+    }
+
+    /// Acts only when the state differs from the last call, so re-checks never
+    /// undo a toggle.
+    pub fn set_ac(&mut self, on_ac: bool) {
+        if on_ac == self.on_ac {
+            return;
+        }
+        self.on_ac = on_ac;
+        if on_ac {
+            self.paused = false;
+        } else if self.battery == BatteryMode::Pause {
+            self.paused = true;
+        }
+    }
+
+    pub fn toggle(&mut self) {
+        self.paused = !self.paused;
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn throttled(&self) -> bool {
+        !self.on_ac && self.battery == BatteryMode::Throttle
+    }
+}
 
 const POWER_SUPPLY_DIR: &str = "/sys/class/power_supply";
 
@@ -58,60 +110,38 @@ pub fn screen_locked() -> bool {
 }
 
 /// Listens for kernel uevents so power changes are noticed immediately.
-pub struct Watcher {
-    sock: Option<OwnedFd>,
-}
+pub struct Watcher(Option<OwnedFd>);
 
 impl Watcher {
     /// If the socket can't be opened, the watcher is inert and the caller's
     /// periodic re-check is the only source of updates.
     pub fn open() -> Self {
-        let open = || -> io::Result<OwnedFd> {
-            unsafe {
-                let fd = libc::socket(
-                    libc::AF_NETLINK,
-                    libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                    libc::NETLINK_KOBJECT_UEVENT,
-                );
-                if fd < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let fd = OwnedFd::from_raw_fd(fd);
-                let mut addr: libc::sockaddr_nl = std::mem::zeroed();
-                addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-                // Group 1: events broadcast by the kernel itself; readable without privileges.
-                addr.nl_groups = 1;
-                let len = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
-                if libc::bind(fd.as_raw_fd(), &addr as *const _ as *const libc::sockaddr, len) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(fd)
-            }
+        let open = || -> nix::Result<OwnedFd> {
+            let flags = SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC;
+            let protocol = SockProtocol::NetlinkKObjectUEvent;
+            let fd = socket(AddressFamily::Netlink, SockType::Datagram, flags, protocol)?;
+            // Group 1: events broadcast by the kernel itself; readable without privileges.
+            bind(fd.as_raw_fd(), &NetlinkAddr::new(0, 1))?;
+            Ok(fd)
         };
-        match open() {
-            Ok(fd) => Watcher { sock: Some(fd) },
-            Err(e) => {
-                eprintln!("shades: cannot listen for power events ({e}); falling back to polling");
-                Watcher { sock: None }
-            }
-        }
+        Watcher(
+            open()
+                .map_err(|e| eprintln!("shades: cannot listen for power events ({e}); polling instead"))
+                .ok(),
+        )
     }
 
     pub fn fd(&self) -> Option<BorrowedFd<'_>> {
-        self.sock.as_ref().map(|s| s.as_fd())
+        self.0.as_ref().map(|s| s.as_fd())
     }
 
     /// Drains pending events; true if any of them concerned a power supply.
     pub fn drain(&self) -> bool {
-        let Some(sock) = &self.sock else { return false };
+        let Some(sock) = &self.0 else { return false };
         let mut buf = [0u8; 8192];
         let mut seen = false;
-        loop {
-            let n = unsafe { libc::recv(sock.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
-            if n <= 0 {
-                break;
-            }
-            seen |= is_power_supply_event(&buf[..n as usize]);
+        while let Ok(n @ 1..) = recv(sock.as_raw_fd(), &mut buf, MsgFlags::empty()) {
+            seen |= is_power_supply_event(&buf[..n]);
         }
         seen
     }
@@ -125,6 +155,45 @@ fn is_power_supply_event(msg: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_mode_follows_ac_changes() {
+        assert!(!Power::new(BatteryMode::Pause, true).paused());
+        let mut p = Power::new(BatteryMode::Pause, false);
+        assert!(p.paused());
+        p.set_ac(true);
+        assert!(!p.paused());
+        p.set_ac(false);
+        assert!(p.paused());
+    }
+
+    #[test]
+    fn toggle_survives_rechecks_but_not_ac_changes() {
+        let mut p = Power::new(BatteryMode::Pause, false);
+        p.toggle();
+        p.set_ac(false);
+        assert!(!p.paused());
+        p.set_ac(true); // already running: stays running
+        assert!(!p.paused());
+        p.toggle();
+        p.set_ac(true);
+        assert!(p.paused());
+        p.set_ac(false); // already paused: stays paused
+        assert!(p.paused());
+        p.set_ac(true);
+        assert!(!p.paused());
+    }
+
+    #[test]
+    fn other_modes_do_not_pause_on_battery() {
+        for (mode, throttled) in [(BatteryMode::Throttle, true), (BatteryMode::Run, false)] {
+            let mut p = Power::new(mode, true);
+            assert!(!p.throttled());
+            p.set_ac(false);
+            assert!(!p.paused());
+            assert_eq!(p.throttled(), throttled);
+        }
+    }
 
     fn fake_supply(root: &Path, name: &str, files: &[(&str, &str)]) {
         let dir = root.join(name);

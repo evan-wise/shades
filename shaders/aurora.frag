@@ -1,0 +1,34 @@
+// Aurora: three rayed curtains of light swaying over dark hills and a few stars.
+void mainImage(out vec4 o, in vec2 fc) {
+    vec2 uv = centered(fc);
+    vec3 col = mix(vec3(0.075, 0.088, 0.092), vec3(0.030, 0.034, 0.042), smoothstep(-0.4, 0.4, uv.y));
+
+    vec2 g = fc * 1080.0 / iResolution.y / 34.0;
+    vec2 h = hash22(floor(g));
+    vec2 v = (fract(g) - mix(vec2(0.1), vec2(0.9), hash22(floor(g) + 40.0))) * 34.0;
+    col += FG * step(h.x, 0.35) * (0.1 + 0.5 * h.y * h.y * h.y) * exp(-dot(v, v));
+
+    for (int i = 0; i < 3; i++) {
+        float fi = float(i);
+        float t = iTime * (0.016 + 0.005 * fi);
+        // The curtain hangs from a slowly folding line; x is bent so rays bunch up.
+        float x = uv.x + 0.22 * sin(uv.x * 2.1 + t * 3.0 + fi * 2.0) + 0.04 * uv.y;
+        float base = -0.17 + 0.13 * fi + 0.22 * (noise1(x * 1.6 + t, fi) - 0.5)
+                   + 0.05 * (noise1(x * 5.0 - t * 2.0, fi + 9.0) - 0.5);
+        float y = uv.y - base;
+        float rays = 0.45 + 0.35 * noise1(x * 16.0 + t * 5.0, fi + 20.0)
+                          + 0.20 * noise1(x * 47.0 - t * 7.0, fi + 30.0);
+        float glow = smoothstep(0.15, 0.85, noise1(x * 1.3 - t * 1.7, fi + 40.0));
+        float height = 0.10 + 0.16 * rays;
+        float light = smoothstep(-0.035, 0.03, y) * exp(-max(y, 0.0) / height) * rays * glow;
+        vec3 c = mix(AQUA, BLUE, smoothstep(0.0, 0.16, y));
+        c = mix(c, PURPLE, smoothstep(0.10, 0.42, y));
+        col += c * light * (0.95 - 0.2 * fi);
+    }
+
+    float hill = -0.40 + 0.13 * noise1(uv.x * 2.3 + 5.0, 50.0) + 0.03 * noise1(uv.x * 9.0, 51.0)
+               + 0.006 * noise1(uv.x * 60.0, 52.0);
+    float aa = 1.0 / iResolution.y;
+    col = mix(col, BG0H * 0.35, smoothstep(aa, -aa, uv.y - hill));
+    o = vec4(vignette(col, uv), 1.0);
+}

@@ -7,9 +7,11 @@
 //! every shader. Each shader file defines `void mainImage(out vec4 fragColor, in vec2 fragCoord)`
 //! and may use the uniforms `iResolution` (vec3) and `iTime` (float).
 //!
-//! Power management is built in (see `power.rs`): full frame rate (--fps) on
-//! AC, and on battery either pause (the last frame stays on screen) or throttle
-//! to --low-fps, per --battery. It also pauses while hyprlock is running.
+//! Power management is built in (see `power.rs`): the animation pauses on
+//! battery (the last frame stays on screen) and resumes on AC, or on battery
+//! throttles to --low-fps or keeps running, per --battery. SIGUSR1 toggles it
+//! at any time. It also pauses while hyprlock is running, and outputs that the
+//! compositor reports as hidden are not drawn.
 //!
 //! Surfaces are rendered at the output's logical resolution and upscaled by
 //! the compositor, which is plenty for a wallpaper and keeps GPU cost low.
@@ -19,17 +21,19 @@ mod power;
 use std::error::Error;
 use std::ffi::c_void;
 use std::os::fd::AsFd;
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use glow::HasContext;
 use khronos_egl as egl;
+use nix::errno::Errno;
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::sys::signal::{SigSet, Signal};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
-    wl_compositor::WlCompositor, wl_output::WlOutput, wl_region::WlRegion, wl_registry,
-    wl_registry::WlRegistry, wl_surface::WlSurface,
+    wl_callback::{self, WlCallback}, wl_compositor::WlCompositor, wl_output::WlOutput,
+    wl_region::WlRegion, wl_registry::{self, WlRegistry}, wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_egl::WlEglSurface;
@@ -38,21 +42,15 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_surface_v1::{self, Anchor, ZwlrLayerSurfaceV1},
 };
 
+use power::{BatteryMode, Power};
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Run,
-    Throttle,
-    Pause,
-}
-
 struct Args {
-    shaders: Vec<String>,
+    shaders: Vec<PathBuf>,
     fps: f64,
     low_fps: f64,
-    /// What to do on battery power.
-    battery: Mode,
+    battery: BatteryMode,
     /// Seconds between the start of one crossfade and the next; 0 disables cycling.
     cycle: f64,
     fade: f64,
@@ -66,16 +64,16 @@ const USAGE: &str = "usage: shades (--shader FILE)... | --shader-dir DIR  [optio
       --fade SECS       crossfade duration (default 4)
       --shuffle         pick the next shader at random instead of in order
   -f, --fps N           frame rate while running (default 60)
-  -b, --battery MODE    on battery: pause, throttle or run (default throttle)
+  -b, --battery MODE    on battery: pause, throttle or run (default pause)
   -l, --low-fps N       frame rate when throttled on battery (default 20)
-Always pauses while hyprlock is running.";
+SIGUSR1 pauses or resumes the animation. Always pauses while hyprlock is running.";
 
-fn parse_args() -> std::result::Result<Args, String> {
+fn parse_args() -> Result<Args> {
     let mut a = Args {
         shaders: Vec::new(),
         fps: 60.0,
         low_fps: 20.0,
-        battery: Mode::Throttle,
+        battery: BatteryMode::Pause,
         cycle: 0.0,
         fade: 4.0,
         shuffle: false,
@@ -83,42 +81,47 @@ fn parse_args() -> std::result::Result<Args, String> {
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value"));
+        let mut number = || value()?.parse::<f64>().map_err(|_| format!("bad {flag}"));
         match flag.as_str() {
-            "-s" | "--shader" => a.shaders.push(value()?),
+            "-s" | "--shader" => a.shaders.push(value()?.into()),
             "-d" | "--shader-dir" => {
                 let dir = value()?;
-                let mut found: Vec<String> = std::fs::read_dir(&dir)
+                let mut found: Vec<PathBuf> = std::fs::read_dir(&dir)
                     .map_err(|e| format!("cannot read {dir}: {e}"))?
-                    .filter_map(|e| e.ok())
-                    .map(|e| e.path())
+                    .filter_map(|e| Some(e.ok()?.path()))
                     .filter(|p| p.extension().is_some_and(|x| x == "frag"))
-                    .map(|p| p.to_string_lossy().into_owned())
                     .collect();
                 found.sort();
                 a.shaders.extend(found);
             }
-            "-c" | "--cycle" => a.cycle = value()?.parse().map_err(|_| "bad --cycle")?,
-            "--fade" => a.fade = value()?.parse().map_err(|_| "bad --fade")?,
+            "-c" | "--cycle" => a.cycle = number()?,
+            "--fade" => a.fade = number()?,
             "--shuffle" => a.shuffle = true,
-            "-f" | "--fps" => a.fps = value()?.parse().map_err(|_| "bad --fps")?,
-            "-l" | "--low-fps" => a.low_fps = value()?.parse().map_err(|_| "bad --low-fps")?,
+            "-f" | "--fps" => a.fps = number()?,
+            "-l" | "--low-fps" => a.low_fps = number()?,
             "-b" | "--battery" => {
                 a.battery = match value()?.as_str() {
-                    "run" => Mode::Run,
-                    "throttle" => Mode::Throttle,
-                    "pause" => Mode::Pause,
-                    other => return Err(format!("unknown battery mode {other}")),
+                    "run" => BatteryMode::Run,
+                    "throttle" => BatteryMode::Throttle,
+                    "pause" => BatteryMode::Pause,
+                    other => return Err(format!("unknown battery mode {other}").into()),
                 }
             }
-            "-h" | "--help" => return Err(String::new()),
-            other => return Err(format!("unknown argument {other}")),
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown argument {other}").into()),
         }
     }
     if a.shaders.is_empty() {
         return Err("no shaders given".into());
     }
-    if a.fps <= 0.0 || a.low_fps <= 0.0 || a.fade <= 0.0 || a.cycle < 0.0 {
-        return Err("frame rates and --fade must be positive".into());
+    if [a.fps, a.low_fps].iter().any(|fps| !(0.1..=1000.0).contains(fps)) {
+        return Err("frame rates must be between 0.1 and 1000".into());
+    }
+    if !(a.fade > 0.0 && a.fade.is_finite() && a.cycle >= 0.0) {
+        return Err("--fade must be positive and --cycle not negative".into());
     }
     Ok(a)
 }
@@ -134,81 +137,59 @@ struct Scene {
 /// pausing or throttling never skips ahead.
 struct Cycle {
     count: usize,
+    /// Infinite when there is nothing to cycle through.
     interval: f64,
     fade: f64,
-    shuffle: bool,
-    rng: u64,
+    /// Random state when shuffling, None to go in order.
+    rng: Option<u64>,
     current: usize,
     current_start: f64,
     next: usize,
 }
 
 impl Cycle {
-    fn new(count: usize, cycle: f64, fade: f64, shuffle: bool) -> Self {
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(1, |d| d.as_nanos() as u64)
-            | 1;
-        let mut c = Cycle {
-            count,
-            // Each shader must be fully visible for at least as long as it fades.
-            interval: if cycle > 0.0 { cycle.max(fade * 2.0) } else { 0.0 },
-            fade,
-            shuffle,
-            rng: seed,
-            current: 0,
-            current_start: 0.0,
-            next: 0,
-        };
-        if shuffle && count > 1 {
-            c.current = c.random() % count;
+    /// Shuffles if given a (nonzero) random seed.
+    fn new(count: usize, cycle: f64, fade: f64, seed: Option<u64>) -> Self {
+        // Each shader must be fully visible for at least as long as it fades.
+        let interval = if cycle > 0.0 && count > 1 { cycle.max(fade * 2.0) } else { f64::INFINITY };
+        let mut c = Cycle { count, interval, fade, rng: seed, current: 0, current_start: 0.0, next: 0 };
+        if let Some(seed) = seed {
+            c.current = (seed >> 11) as usize % count;
         }
         c.next = c.pick();
         c
     }
 
-    fn random(&mut self) -> usize {
-        // xorshift64
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        (self.rng >> 11) as usize
-    }
-
+    /// The shader to show after the current one; never the same one again
+    /// unless it is the only one.
     fn pick(&mut self) -> usize {
-        if self.count < 2 {
-            0
-        } else if self.shuffle {
-            loop {
-                let r = self.random() % self.count;
-                if r != self.current {
-                    return r;
-                }
+        let step = match &mut self.rng {
+            Some(rng) if self.count > 1 => {
+                // xorshift64
+                *rng ^= *rng << 13;
+                *rng ^= *rng >> 7;
+                *rng ^= *rng << 17;
+                1 + (*rng >> 11) as usize % (self.count - 1)
             }
-        } else {
-            (self.current + 1) % self.count
-        }
+            _ => 1,
+        };
+        (self.current + step) % self.count
     }
 
     fn scene(&mut self, t: f64) -> Scene {
-        if self.interval > 0.0 && self.count > 1 {
-            loop {
-                let fade_start = self.current_start + self.interval;
-                if t < fade_start + self.fade {
-                    break;
-                }
-                self.current = self.next;
-                self.current_start = fade_start;
-                self.next = self.pick();
-            }
+        while t >= self.current_start + self.interval + self.fade {
+            self.current = self.next;
+            self.current_start += self.interval;
+            self.next = self.pick();
         }
-        let current = (self.current, (t - self.current_start) as f32);
-        let fade_start = self.current_start + self.interval;
-        let incoming = (self.interval > 0.0 && self.count > 1 && t >= fade_start).then(|| {
-            let x = ((t - fade_start) / self.fade).clamp(0.0, 1.0);
-            (self.next, (t - fade_start) as f32, (x * x * (3.0 - 2.0 * x)) as f32)
-        });
-        Scene { current, incoming }
+        let fading = t - (self.current_start + self.interval);
+        Scene {
+            current: (self.current, (t - self.current_start) as f32),
+            incoming: (fading >= 0.0).then(|| {
+                let x = fading / self.fade;
+                (self.next, fading as f32, (x * x * (3.0 - 2.0 * x)) as f32)
+            }),
+        }
     }
 }
 
@@ -258,119 +239,103 @@ struct Gfx {
     display: egl::Display,
     config: egl::Config,
     context: egl::Context,
-    /// (name, source) of every shader, in cycle order.
-    sources: Vec<(String, String)>,
-    // Created lazily: GL needs a current surface before it can be used.
-    gl: Option<glow::Context>,
-    vao: Option<glow::VertexArray>,
-    /// One slot per source; None if that shader failed to compile.
+    gl: glow::Context,
+    /// One slot per shader, in cycle order; None if it failed to compile.
     programs: Vec<Option<Program>>,
 }
 
 impl Gfx {
-    fn new(conn: &Connection, shader_paths: &[String]) -> Result<Self> {
-        let mut sources = Vec::new();
-        for path in shader_paths {
-            let src = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-            sources.push((path.clone(), src));
-        }
+    /// Sets up EGL and compiles every shader. A shader that fails is reported
+    /// and drawn as a plain background; it is an error only if none compile.
+    fn new(conn: &Connection, shader_paths: &[PathBuf]) -> Result<Self> {
         let egl = unsafe { egl::DynamicInstance::<egl::EGL1_4>::load_required() }
             .map_err(|e| format!("cannot load libEGL: {e}"))?;
         let display_ptr = conn.backend().display_ptr() as *mut c_void;
         let display = unsafe { egl.get_display(display_ptr) }.ok_or("eglGetDisplay failed")?;
         egl.initialize(display)?;
         egl.bind_api(egl::OPENGL_ES_API)?;
-        let config = egl
-            .choose_first_config(
-                display,
-                &[
-                    egl::SURFACE_TYPE, egl::WINDOW_BIT,
-                    egl::RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-                    egl::RED_SIZE, 8, egl::GREEN_SIZE, 8, egl::BLUE_SIZE, 8,
-                    egl::NONE,
-                ],
-            )?
-            .ok_or("no suitable EGL config")?;
-        let context = egl.create_context(
-            display,
-            config,
-            None,
-            &[egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE],
-        )?;
-        Ok(Gfx { egl, display, config, context, sources, gl: None, vao: None, programs: Vec::new() })
-    }
+        let attributes = [
+            egl::SURFACE_TYPE, egl::WINDOW_BIT,
+            egl::RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+            egl::RED_SIZE, 8, egl::GREEN_SIZE, 8, egl::BLUE_SIZE, 8,
+            egl::NONE,
+        ];
+        let config =
+            egl.choose_first_config(display, &attributes)?.ok_or("no suitable EGL config")?;
+        let context =
+            egl.create_context(display, config, None, &[egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE])?;
+        // No surface yet (EGL_KHR_surfaceless_context); enough to compile shaders.
+        egl.make_current(display, None, None, Some(context))?;
 
-    fn make_current(&self, surface: egl::Surface) -> Result<()> {
-        self.egl
-            .make_current(self.display, Some(surface), Some(surface), Some(self.context))?;
-        // We pace frames ourselves; don't let swap block on the compositor.
-        self.egl.swap_interval(self.display, 0)?;
-        Ok(())
-    }
-
-    /// Compiles every shader. A shader that fails is reported and drawn as a
-    /// plain background; it is an error only if none of them compile.
-    fn init_programs(&mut self) -> Result<()> {
-        let egl = &self.egl;
         let gl = unsafe {
             glow::Context::from_loader_function(|name| {
                 egl.get_proc_address(name).map_or(std::ptr::null(), |p| p as *const c_void)
             })
         };
-        let vao = unsafe { gl.create_vertex_array()? };
-        let mut programs = Vec::new();
-        for (name, src) in &self.sources {
-            match unsafe { build_program(&gl, src) } {
-                Ok(p) => programs.push(Some(p)),
-                Err(e) => {
-                    eprintln!("shades: {name}: {e}");
-                    programs.push(None);
-                }
-            }
+        unsafe {
+            // Drawing needs a vertex array bound, even an empty one.
+            gl.bind_vertex_array(Some(gl.create_vertex_array()?));
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            // Gruvbox bg0, shown in place of a shader that failed to compile.
+            gl.clear_color(0.157, 0.157, 0.157, 1.0);
+        }
+        let mut programs = Vec::with_capacity(shader_paths.len());
+        for path in shader_paths {
+            let src = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            let program = unsafe { build_program(&gl, &src) };
+            programs.push(program.map_err(|e| eprintln!("shades: {}: {e}", path.display())).ok());
         }
         if programs.iter().all(Option::is_none) {
             return Err("no shader compiled".into());
         }
-        self.gl = Some(gl);
-        self.vao = Some(vao);
-        self.programs = programs;
-        Ok(())
+        Ok(Gfx { egl, display, config, context, gl, programs })
     }
 
-    fn draw(&mut self, out: &Output, scene: &Scene) -> Result<()> {
-        let Some(surface) = out.egl_surface else { return Ok(()) };
+    fn make_current(&self, surface: egl::Surface) -> Result<()> {
+        Ok(self.egl.make_current(self.display, Some(surface), Some(surface), Some(self.context))?)
+    }
+
+    fn create_window(&self, surface: &WlSurface, w: i32, h: i32) -> Result<Window> {
+        let native = WlEglSurface::new(surface.id(), w, h)?;
+        let handle = native.ptr() as egl::NativeWindowType;
+        let surface =
+            unsafe { self.egl.create_window_surface(self.display, self.config, handle, None)? };
+        // We pace frames ourselves; don't let swap block on the compositor.
         self.make_current(surface)?;
-        if self.gl.is_none() {
-            self.init_programs()?;
-        }
-        let gl = self.gl.as_ref().unwrap();
-        let (w, h) = out.size;
+        self.egl.swap_interval(self.display, 0)?;
+        Ok(Window { native, surface, size: (w, h) })
+    }
+
+    fn draw(&self, window: &Window, scene: &Scene) -> Result<()> {
+        self.make_current(window.surface)?;
+        let gl = &self.gl;
+        let (w, h) = window.size;
+        let pass = |idx: usize, time: f32, fade: f32| unsafe {
+            let Some(p) = &self.programs[idx] else {
+                // Mid-fade, leave the outgoing shader up until the fade ends.
+                if fade == 1.0 {
+                    gl.clear(glow::COLOR_BUFFER_BIT);
+                }
+                return;
+            };
+            gl.use_program(Some(p.program));
+            gl.uniform_3_f32(p.u_resolution.as_ref(), w as f32, h as f32, 1.0);
+            gl.uniform_1_f32(p.u_time.as_ref(), time);
+            gl.uniform_1_f32(p.u_fade.as_ref(), fade);
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        };
         unsafe {
             gl.viewport(0, 0, w, h);
-            gl.bind_vertex_array(self.vao);
             gl.disable(glow::BLEND);
-            // A shader that failed to compile leaves the screen cleared to Gruvbox bg0.
-            gl.clear_color(0.157, 0.157, 0.157, 1.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
-            let pass = |idx: usize, time: f32, fade: f32| {
-                if let Some(Some(p)) = self.programs.get(idx) {
-                    gl.use_program(Some(p.program));
-                    gl.uniform_3_f32(p.u_resolution.as_ref(), w as f32, h as f32, 1.0);
-                    gl.uniform_1_f32(p.u_time.as_ref(), time);
-                    gl.uniform_1_f32(p.u_fade.as_ref(), fade);
-                    gl.draw_arrays(glow::TRIANGLES, 0, 3);
-                }
-            };
-            pass(scene.current.0, scene.current.1, 1.0);
-            if let Some((idx, time, alpha)) = scene.incoming {
-                // Blend the incoming shader over the current one; no FBOs needed.
-                gl.enable(glow::BLEND);
-                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-                pass(idx, time, alpha);
-            }
         }
-        self.egl.swap_buffers(self.display, surface)?;
-        Ok(())
+        pass(scene.current.0, scene.current.1, 1.0);
+        if let Some((idx, time, alpha)) = scene.incoming {
+            // Blend the incoming shader over the current one; no FBOs needed.
+            unsafe { gl.enable(glow::BLEND) };
+            pass(idx, time, alpha);
+        }
+        Ok(self.egl.swap_buffers(self.display, window.surface)?)
     }
 }
 
@@ -411,15 +376,39 @@ unsafe fn build_program(gl: &glow::Context, shader_src: &str) -> Result<Program>
 // Wayland
 // ---------------------------------------------------------------------------
 
+struct Window {
+    native: WlEglSurface,
+    surface: egl::Surface,
+    size: (i32, i32),
+}
+
 struct Output {
     /// wl_registry global name; identifies the output across hotplug events.
     name: u32,
     wl_output: WlOutput,
     surface: WlSurface,
     layer: ZwlrLayerSurfaceV1,
-    egl_window: Option<WlEglSurface>,
-    egl_surface: Option<egl::Surface>,
-    size: (i32, i32),
+    /// Created on the first configure event.
+    window: Option<Window>,
+    /// The compositor has yet to ask for another frame. It doesn't ask while
+    /// the output is off or covered, so nothing is rendered in vain.
+    awaiting_frame: bool,
+    next_draw: Instant,
+}
+
+impl Output {
+    fn ready(&self) -> bool {
+        self.window.is_some() && !self.awaiting_frame
+    }
+
+    fn draw(&mut self, gfx: &Gfx, scene: &Scene, qh: &QueueHandle<App>) -> Result<()> {
+        let Some(window) = &self.window else { return Ok(()) };
+        if !self.awaiting_frame {
+            self.surface.frame(qh, self.name); // committed by the buffer swap
+            self.awaiting_frame = true;
+        }
+        gfx.draw(window, scene)
+    }
 }
 
 struct App {
@@ -428,7 +417,9 @@ struct App {
     outputs: Vec<Output>,
     gfx: Gfx,
     shader_time: f64,
+    last_draw: Instant,
     cycle: Cycle,
+    /// Set by event handlers, which cannot return errors.
     error: Option<Box<dyn Error>>,
 }
 
@@ -457,19 +448,18 @@ impl App {
             wl_output,
             surface,
             layer,
-            egl_window: None,
-            egl_surface: None,
-            size: (0, 0),
+            window: None,
+            awaiting_frame: false,
+            next_draw: Instant::now(),
         });
     }
 
     fn remove_output(&mut self, name: u32) {
         let Some(i) = self.outputs.iter().position(|o| o.name == name) else { return };
         let out = self.outputs.remove(i);
-        if let Some(s) = out.egl_surface {
-            let _ = self.gfx.egl.destroy_surface(self.gfx.display, s);
+        if let Some(window) = out.window {
+            let _ = self.gfx.egl.destroy_surface(self.gfx.display, window.surface);
         }
-        drop(out.egl_window);
         out.layer.destroy();
         out.surface.destroy();
         if out.wl_output.version() >= 3 {
@@ -477,14 +467,38 @@ impl App {
         }
     }
 
-    fn draw_all(&mut self) {
-        let scene = self.cycle.scene(self.shader_time);
-        for i in 0..self.outputs.len() {
-            if let Err(e) = self.gfx.draw(&self.outputs[i], &scene) {
-                self.error = Some(e);
-                return;
-            }
+    fn configure(&mut self, name: u32, w: i32, h: i32, qh: &QueueHandle<App>) -> Result<()> {
+        let Some(out) = self.outputs.iter_mut().find(|o| o.name == name) else { return Ok(()) };
+        if let Some(window) = &mut out.window {
+            window.native.resize(w, h, 0, 0);
+            window.size = (w, h);
+        } else {
+            out.window = Some(self.gfx.create_window(&out.surface, w, h)?);
         }
+        // Always render once (even while paused) so the surface is mapped and
+        // shows a frame.
+        out.draw(&self.gfx, &self.cycle.scene(self.shader_time), qh)
+    }
+
+    /// Draws every output that is ready for its next frame.
+    fn draw_due(&mut self, period: Duration, qh: &QueueHandle<App>) -> Result<()> {
+        let now = Instant::now();
+        let mut due = self.outputs.iter_mut().filter(|o| o.ready() && o.next_draw <= now).peekable();
+        if due.peek().is_none() {
+            return Ok(());
+        }
+        // Time advances only while we are rendering: a pause or a long stall
+        // must not make the animation jump.
+        let dt = now.duration_since(self.last_draw).min(period.max(Duration::from_millis(100)));
+        self.last_draw = now;
+        self.shader_time += dt.as_secs_f64();
+        let scene = self.cycle.scene(self.shader_time);
+        for out in due {
+            out.draw(&self.gfx, &scene, qh)?;
+            // Keep to a steady beat unless we have fallen behind.
+            out.next_draw = (out.next_draw + period).max(now);
+        }
+        Ok(())
     }
 }
 
@@ -514,56 +528,34 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for App {
         event: zwlr_layer_surface_v1::Event,
         name: &u32,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
             zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
                 layer.ack_configure(serial);
-                let Some(i) = app.outputs.iter().position(|o| o.name == *name) else { return };
-                if width == 0 || height == 0 {
-                    return;
-                }
-                let (w, h) = (width as i32, height as i32);
-                let gfx = &app.gfx;
-                let out = &mut app.outputs[i];
-                out.size = (w, h);
-                match &out.egl_window {
-                    Some(win) => win.resize(w, h, 0, 0),
-                    None => {
-                        let win = match WlEglSurface::new(out.surface.id(), w, h) {
-                            Ok(win) => win,
-                            Err(e) => {
-                                app.error = Some(e.into());
-                                return;
-                            }
-                        };
-                        let surf = unsafe {
-                            gfx.egl.create_window_surface(
-                                gfx.display,
-                                gfx.config,
-                                win.ptr() as egl::NativeWindowType,
-                                None,
-                            )
-                        };
-                        match surf {
-                            Ok(s) => out.egl_surface = Some(s),
-                            Err(e) => {
-                                app.error = Some(e.into());
-                                return;
-                            }
-                        }
-                        out.egl_window = Some(win);
+                if width > 0 && height > 0 {
+                    if let Err(e) = app.configure(*name, width as i32, height as i32, qh) {
+                        app.error = Some(e);
                     }
-                }
-                // Always render once (even while paused) so the surface is
-                // mapped and shows a frame.
-                let scene = app.cycle.scene(app.shader_time);
-                if let Err(e) = app.gfx.draw(&app.outputs[i], &scene) {
-                    app.error = Some(e);
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => app.remove_output(*name),
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlCallback, u32> for App {
+    fn event(
+        app: &mut Self,
+        _: &WlCallback,
+        _: wl_callback::Event,
+        name: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let Some(out) = app.outputs.iter_mut().find(|o| o.name == *name) {
+            out.awaiting_frame = false;
         }
     }
 }
@@ -582,25 +574,12 @@ ignore_events!(WlCompositor, WlOutput, WlRegion, WlSurface, ZwlrLayerShellV1);
 // Main loop
 // ---------------------------------------------------------------------------
 
-fn run() -> Result<()> {
-    let args = match parse_args() {
-        Ok(a) => a,
-        Err(msg) => {
-            if !msg.is_empty() {
-                eprintln!("shades: {msg}");
-            }
-            eprintln!("{USAGE}");
-            std::process::exit(2);
-        }
-    };
-
+fn run(args: &Args) -> Result<()> {
     // Handle signals through a signalfd so they wake poll() without races.
-    let mut mask = SigSet::empty();
-    for s in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
-        mask.add(s);
-    }
+    let mask: SigSet =
+        [Signal::SIGUSR1, Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP].into_iter().collect();
     mask.thread_block()?;
-    let sigfd = SignalFd::with_flags(&mask, SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK)?;
+    let signals = SignalFd::with_flags(&mask, SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK)?;
 
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init::<App>(&conn)?;
@@ -610,13 +589,15 @@ fn run() -> Result<()> {
     let compositor: WlCompositor = globals.bind(&qh, 4..=6, ())?;
     let layer_shell: ZwlrLayerShellV1 =
         globals.bind(&qh, 1..=4, ()).map_err(|_| "compositor lacks wlr-layer-shell")?;
+    let seed = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1);
     let mut app = App {
         compositor,
         layer_shell,
         outputs: Vec::new(),
         gfx,
         shader_time: 0.0,
-        cycle: Cycle::new(args.shaders.len(), args.cycle, args.fade, args.shuffle),
+        last_draw: Instant::now(),
+        cycle: Cycle::new(args.shaders.len(), args.cycle, args.fade, args.shuffle.then_some(seed)),
         error: None,
     };
 
@@ -627,104 +608,74 @@ fn run() -> Result<()> {
         app.add_output(globals.registry(), name, version, &qh);
     }
 
-    let watcher = power::Watcher::open();
     // Safety net in case a uevent is missed, and the only way to notice hyprlock.
     const RECHECK: Duration = Duration::from_secs(5);
-    let desired_mode = || {
-        if power::screen_locked() {
-            Mode::Pause
-        } else if power::on_ac() {
-            Mode::Run
-        } else {
-            args.battery
-        }
-    };
-    let mut mode = desired_mode();
+    let watcher = power::Watcher::open();
+    let mut power = Power::new(args.battery, power::on_ac());
+    // Scanning for hyprlock is pointless while paused anyway.
+    let animating = |power: &Power| !power.paused() && !power::screen_locked();
+    let mut animate = animating(&power);
     let mut next_check = Instant::now() + RECHECK;
-    let mut last_draw = Instant::now();
-    let mut next_draw = last_draw;
-    let mut running = true;
 
-    while running {
+    loop {
         queue.dispatch_pending(&mut app)?;
         if let Some(e) = app.error.take() {
             return Err(e);
         }
+        if animate {
+            let fps = if power.throttled() { args.low_fps } else { args.fps };
+            app.draw_due(Duration::from_secs_f64(1.0 / fps), &qh)?;
+        }
         queue.flush()?;
         let Some(guard) = queue.prepare_read() else { continue };
 
-        // Wake for the next frame (unless paused) or the next periodic check.
-        let mut wake = next_check;
-        if mode != Mode::Pause {
-            wake = wake.min(next_draw);
-        }
+        // Wake for the next frame or the next periodic check.
+        let next_draw = app.outputs.iter().filter(|o| animate && o.ready()).map(|o| o.next_draw).min();
+        let wake = next_draw.map_or(next_check, |t| t.min(next_check));
         let ms = wake.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
-        let timeout = PollTimeout::try_from(ms.ceil() as i32)?;
-        let (wl_ready, sig_ready, power_ready) = {
-            let mut fds = vec![
-                PollFd::new(guard.connection_fd(), PollFlags::POLLIN),
-                PollFd::new(sigfd.as_fd(), PollFlags::POLLIN),
-            ];
-            if let Some(fd) = watcher.fd() {
-                fds.push(PollFd::new(fd, PollFlags::POLLIN));
-            }
-            match poll(&mut fds, timeout) {
-                Ok(_) | Err(nix::errno::Errno::EINTR) => {}
-                Err(e) => return Err(e.into()),
-            }
-            let ready = |f: Option<&PollFd>| {
-                f.and_then(|f| f.revents()).is_some_and(|r| r.contains(PollFlags::POLLIN))
-            };
-            (ready(fds.first()), ready(fds.get(1)), ready(fds.get(2)))
-        };
+        let mut fds = vec![
+            PollFd::new(guard.connection_fd(), PollFlags::POLLIN),
+            PollFd::new(signals.as_fd(), PollFlags::POLLIN),
+        ];
+        fds.extend(watcher.fd().map(|fd| PollFd::new(fd, PollFlags::POLLIN)));
+        match poll(&mut fds, PollTimeout::try_from(ms.ceil() as i32)?) {
+            Ok(_) | Err(Errno::EINTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let ready = |i: usize| fds.get(i).and_then(|f| f.any()).unwrap_or(false);
+        let (wl_ready, signalled, power_ready) = (ready(0), ready(1), ready(2));
         if wl_ready {
             guard.read()?;
         } else {
             drop(guard);
         }
-        queue.dispatch_pending(&mut app)?;
 
-        if sig_ready {
-            while sigfd.read_signal()?.is_some() {
-                running = false;
-            }
-        }
-
-        let power_event = power_ready && watcher.drain();
-        if power_event || Instant::now() >= next_check {
+        let mut recheck = Instant::now() >= next_check;
+        recheck |= power_ready && watcher.drain();
+        if recheck {
             next_check = Instant::now() + RECHECK;
-            let new_mode = desired_mode();
-            if new_mode != mode {
-                mode = new_mode;
-                last_draw = Instant::now();
-                next_draw = last_draw;
+            power.set_ac(power::on_ac());
+        }
+        if signalled {
+            while let Some(info) = signals.read_signal()? {
+                if info.ssi_signo != Signal::SIGUSR1 as u32 {
+                    return Ok(());
+                }
+                power.toggle();
             }
         }
-
-        if mode != Mode::Pause && Instant::now() >= next_draw {
-            let t = Instant::now();
-            // Don't let a long stall make the animation jump; time only
-            // advances while we are actually rendering.
-            let dt = t.duration_since(last_draw).as_secs_f64();
-            if dt <= 0.5 {
-                app.shader_time += dt;
-            }
-            last_draw = t;
-            app.draw_all();
-            let fps = if mode == Mode::Throttle { args.low_fps } else { args.fps };
-            next_draw = Instant::now() + Duration::from_secs_f64(1.0 / fps);
+        if recheck || signalled {
+            animate = animating(&power);
         }
     }
-
-    while let Some(name) = app.outputs.first().map(|o| o.name) {
-        app.remove_output(name);
-    }
-    queue.flush()?;
-    Ok(())
 }
 
 fn main() {
-    if let Err(e) = run() {
+    let args = parse_args().unwrap_or_else(|e| {
+        eprintln!("shades: {e}\n{USAGE}");
+        std::process::exit(2);
+    });
+    if let Err(e) = run(&args) {
         eprintln!("shades: {e}");
         std::process::exit(1);
     }
@@ -736,7 +687,7 @@ mod tests {
 
     #[test]
     fn single_shader_never_fades() {
-        let mut c = Cycle::new(1, 10.0, 2.0, false);
+        let mut c = Cycle::new(1, 10.0, 2.0, None);
         let s = c.scene(1000.0);
         assert_eq!(s.current.0, 0);
         assert!(s.incoming.is_none());
@@ -744,7 +695,7 @@ mod tests {
 
     #[test]
     fn crossfades_then_advances_in_order() {
-        let mut c = Cycle::new(3, 10.0, 2.0, false);
+        let mut c = Cycle::new(3, 10.0, 2.0, None);
         assert!(c.scene(9.9).incoming.is_none());
         let mid = c.scene(11.0);
         assert_eq!(mid.current.0, 0);
@@ -761,7 +712,7 @@ mod tests {
 
     #[test]
     fn shuffle_never_repeats_immediately() {
-        let mut c = Cycle::new(4, 4.0, 1.0, true);
+        let mut c = Cycle::new(4, 4.0, 1.0, Some(12345));
         let mut last = c.scene(0.0).current.0;
         for i in 1..200 {
             let cur = c.scene(i as f64 * 4.0 + 1.5).current.0;
@@ -772,7 +723,7 @@ mod tests {
 
     #[test]
     fn disabled_cycle_stays_put() {
-        let mut c = Cycle::new(3, 0.0, 2.0, false);
+        let mut c = Cycle::new(3, 0.0, 2.0, None);
         let s = c.scene(500.0);
         assert_eq!(s.current.0, 0);
         assert!(s.incoming.is_none());

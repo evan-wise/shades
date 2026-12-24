@@ -10,9 +10,9 @@ void mainImage(out vec4 o, in vec2 fc) {
                   fbm(p + 3.0 * q + vec2(8.3, 2.8) - t));
     float f = fbm(p + 3.0 * r);
 
-    vec3 col = BG0;
-    col = mix(col, BLUE,   smoothstep(0.25, 0.70, f) * 0.55);
-    col = mix(col, PURPLE, clamp(length(q), 0.0, 1.0) * 0.35);
-    col = mix(col, ORANGE, smoothstep(0.60, 1.00, r.x) * 0.30);
+    vec3 col = BG0H;
+    col = mix(col, BLUE,   smoothstep(0.38, 0.78, f) * 0.60);
+    col = mix(col, PURPLE, smoothstep(0.40, 0.95, length(q)) * 0.40);
+    col = mix(col, ORANGE, smoothstep(0.52, 0.85, r.x) * 0.45);
     o = vec4(vignette(col, uv), 1.0);
 }
