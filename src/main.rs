@@ -11,7 +11,7 @@
 //! battery (the last frame stays on screen) and resumes on AC, or on battery
 //! throttles to --low-fps or keeps running, per --battery. SIGUSR1 toggles it
 //! at any time. It also pauses while hyprlock is running, and outputs that the
-//! compositor reports as hidden are not drawn.
+//! compositor reports as hidden are not drawn. SIGUSR2 skips to the next shader.
 //!
 //! Surfaces are rendered at the output's logical resolution and upscaled by
 //! the compositor, which is plenty for a wallpaper and keeps GPU cost low.
@@ -66,7 +66,7 @@ const USAGE: &str = "usage: shades (--shader FILE)... | --shader-dir DIR  [optio
   -f, --fps N           frame rate while running (default 60)
   -b, --battery MODE    on battery: pause, throttle or run (default pause)
   -l, --low-fps N       frame rate when throttled on battery (default 20)
-SIGUSR1 pauses or resumes the animation. Always pauses while hyprlock is running.";
+SIGUSR1 pauses or resumes the animation; SIGUSR2 skips to the next shader. Always pauses while hyprlock is running.";
 
 fn parse_args() -> Result<Args> {
     let mut a = Args {
@@ -145,6 +145,8 @@ struct Cycle {
     current: usize,
     current_start: f64,
     next: usize,
+    /// When the fade into the next shader starts (or started).
+    fade_start: f64,
 }
 
 impl Cycle {
@@ -152,7 +154,16 @@ impl Cycle {
     fn new(count: usize, cycle: f64, fade: f64, seed: Option<u64>) -> Self {
         // Each shader must be fully visible for at least as long as it fades.
         let interval = if cycle > 0.0 && count > 1 { cycle.max(fade * 2.0) } else { f64::INFINITY };
-        let mut c = Cycle { count, interval, fade, rng: seed, current: 0, current_start: 0.0, next: 0 };
+        let mut c = Cycle {
+            count,
+            interval,
+            fade,
+            rng: seed,
+            current: 0,
+            current_start: 0.0,
+            next: 0,
+            fade_start: interval,
+        };
         if let Some(seed) = seed {
             c.current = (seed >> 11) as usize % count;
         }
@@ -176,13 +187,34 @@ impl Cycle {
         (self.current + step) % self.count
     }
 
-    fn scene(&mut self, t: f64) -> Scene {
-        while t >= self.current_start + self.interval + self.fade {
-            self.current = self.next;
-            self.current_start += self.interval;
-            self.next = self.pick();
+    /// Makes the next shader current. Its clock started with its fade.
+    fn advance(&mut self) {
+        self.current = self.next;
+        self.current_start = self.fade_start;
+        self.fade_start += self.interval;
+        self.next = self.pick();
+    }
+
+    /// Leaves the current shader early: with a crossfade, or at once if
+    /// nothing is animating. Skipping again during a fade completes it first.
+    fn skip(&mut self, t: f64, animate: bool) {
+        if self.count < 2 {
+            return;
         }
-        let fading = t - (self.current_start + self.interval);
+        if !animate || t >= self.fade_start {
+            self.fade_start = self.fade_start.min(t);
+            self.advance();
+        }
+        if animate {
+            self.fade_start = t;
+        }
+    }
+
+    fn scene(&mut self, t: f64) -> Scene {
+        while t >= self.fade_start + self.fade {
+            self.advance();
+        }
+        let fading = t - self.fade_start;
         Scene {
             current: (self.current, (t - self.current_start) as f32),
             incoming: (fading >= 0.0).then(|| {
@@ -480,6 +512,19 @@ impl App {
         out.draw(&self.gfx, &self.cycle.scene(self.shader_time), qh)
     }
 
+    /// Skips to the next shader. If the animation is stopped, this draws the
+    /// one frame that shows it.
+    fn skip(&mut self, animate: bool, qh: &QueueHandle<App>) -> Result<()> {
+        self.cycle.skip(self.shader_time, animate);
+        if !animate {
+            let scene = self.cycle.scene(self.shader_time);
+            for out in &mut self.outputs {
+                out.draw(&self.gfx, &scene, qh)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Draws every output that is ready for its next frame.
     fn draw_due(&mut self, period: Duration, qh: &QueueHandle<App>) -> Result<()> {
         let now = Instant::now();
@@ -577,7 +622,9 @@ ignore_events!(WlCompositor, WlOutput, WlRegion, WlSurface, ZwlrLayerShellV1);
 fn run(args: &Args) -> Result<()> {
     // Handle signals through a signalfd so they wake poll() without races.
     let mask: SigSet =
-        [Signal::SIGUSR1, Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP].into_iter().collect();
+        [Signal::SIGUSR1, Signal::SIGUSR2, Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP]
+            .into_iter()
+            .collect();
     mask.thread_block()?;
     let signals = SignalFd::with_flags(&mask, SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK)?;
 
@@ -655,17 +702,19 @@ fn run(args: &Args) -> Result<()> {
         if recheck {
             next_check = Instant::now() + RECHECK;
             power.set_ac(power::on_ac());
+            animate = animating(&power);
         }
         if signalled {
             while let Some(info) = signals.read_signal()? {
-                if info.ssi_signo != Signal::SIGUSR1 as u32 {
-                    return Ok(());
+                match Signal::try_from(info.ssi_signo as i32)? {
+                    Signal::SIGUSR1 => {
+                        power.toggle();
+                        animate = animating(&power);
+                    }
+                    Signal::SIGUSR2 => app.skip(animate, &qh)?,
+                    _ => return Ok(()),
                 }
-                power.toggle();
             }
-        }
-        if recheck || signalled {
-            animate = animating(&power);
         }
     }
 }
@@ -719,6 +768,40 @@ mod tests {
             assert_ne!(cur, last);
             last = cur;
         }
+    }
+
+    #[test]
+    fn skip_fades_now_and_restarts_the_interval() {
+        let mut c = Cycle::new(3, 10.0, 2.0, None);
+        c.skip(4.0, true);
+        assert_eq!(c.scene(5.0).incoming.unwrap().0, 1);
+        // Again during the fade: shader 1 is shown at once, 2 fades in.
+        c.skip(5.0, true);
+        let s = c.scene(5.5);
+        assert_eq!((s.current.0, s.incoming.unwrap().0), (1, 2));
+        assert_eq!(c.scene(14.9).current.0, 2);
+        assert!(c.scene(14.9).incoming.is_none());
+        assert!(c.scene(15.1).incoming.is_some());
+    }
+
+    #[test]
+    fn skip_while_stopped_switches_at_once() {
+        let mut c = Cycle::new(3, 0.0, 2.0, None);
+        c.skip(4.0, false);
+        let s = c.scene(4.0);
+        assert_eq!(s.current, (1, 0.0));
+        assert!(s.incoming.is_none());
+        c.skip(4.0, true); // works without --cycle, and then stays put
+        assert_eq!(c.scene(500.0).current.0, 2);
+        assert!(c.scene(500.0).incoming.is_none());
+    }
+
+    #[test]
+    fn skip_with_one_shader_does_nothing() {
+        let mut c = Cycle::new(1, 10.0, 2.0, None);
+        c.skip(4.0, true);
+        c.skip(4.0, false);
+        assert!(c.scene(5.0).incoming.is_none());
     }
 
     #[test]
