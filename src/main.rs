@@ -5,7 +5,10 @@
 //! by drawing the incoming shader over the current one with alpha blending.
 //! A shared Gruvbox palette and noise library (`common.glsl`) is prepended to
 //! every shader. Each shader file defines `void mainImage(out vec4 fragColor, in vec2 fragCoord)`
-//! and may use the uniforms `iResolution` (vec3) and `iTime` (float).
+//! and may use the uniforms `iResolution` (vec3) and `iTime` (float), and for
+//! reacting to the cursor (see `pointer.rs`) `iMouse` and `iLook`
+//! (vec2, pixels), `iHover` (float, 1 while the cursor is moving) and `iWake`
+//! (its recent trail).
 //!
 //! Power management is built in (see `power.rs`): the animation pauses on
 //! battery (the last frame stays on screen) and resumes on AC, or on battery
@@ -16,6 +19,7 @@
 //! Surfaces are rendered at the output's logical resolution and upscaled by
 //! the compositor, which is plenty for a wallpaper and keeps GPU cost low.
 
+mod pointer;
 mod power;
 
 use std::error::Error;
@@ -32,7 +36,7 @@ use nix::sys::signal::{SigSet, Signal};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
-    wl_callback::{self, WlCallback}, wl_compositor::WlCompositor, wl_output::WlOutput,
+    wl_callback::{self, WlCallback}, wl_compositor::WlCompositor, wl_output::{self, WlOutput},
     wl_region::WlRegion, wl_registry::{self, WlRegistry}, wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
@@ -42,6 +46,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_surface_v1::{self, Anchor, ZwlrLayerSurfaceV1},
 };
 
+use pointer::{Cursor, Pointer};
 use power::{BatteryMode, Power};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -242,6 +247,9 @@ precision highp float;
 uniform vec3 iResolution;
 uniform float iTime;
 uniform float iFade;  // output alpha; < 1 while crossfading in
+uniform vec2 iMouse;  // cursor position, lightly eased
+uniform vec2 iLook;   // drifts after it, for parallax; the center if never seen
+uniform float iHover; // fades to 0 when the cursor rests or is elsewhere
 out vec4 shades_out;
 ";
 
@@ -264,6 +272,10 @@ struct Program {
     u_resolution: Option<glow::UniformLocation>,
     u_time: Option<glow::UniformLocation>,
     u_fade: Option<glow::UniformLocation>,
+    u_mouse: Option<glow::UniformLocation>,
+    u_look: Option<glow::UniformLocation>,
+    u_hover: Option<glow::UniformLocation>,
+    u_wake: Option<glow::UniformLocation>,
 }
 
 struct Gfx {
@@ -339,10 +351,11 @@ impl Gfx {
         Ok(Window { native, surface, size: (w, h) })
     }
 
-    fn draw(&self, window: &Window, scene: &Scene) -> Result<()> {
+    fn draw(&self, window: &Window, scene: &Scene, pointer: &Pointer) -> Result<()> {
         self.make_current(window.surface)?;
         let gl = &self.gl;
         let (w, h) = window.size;
+        let input = pointer.uniforms(window.size, Instant::now());
         let pass = |idx: usize, time: f32, fade: f32| unsafe {
             let Some(p) = &self.programs[idx] else {
                 // Mid-fade, leave the outgoing shader up until the fade ends.
@@ -355,6 +368,10 @@ impl Gfx {
             gl.uniform_3_f32(p.u_resolution.as_ref(), w as f32, h as f32, 1.0);
             gl.uniform_1_f32(p.u_time.as_ref(), time);
             gl.uniform_1_f32(p.u_fade.as_ref(), fade);
+            gl.uniform_2_f32(p.u_mouse.as_ref(), input.mouse[0], input.mouse[1]);
+            gl.uniform_2_f32(p.u_look.as_ref(), input.look[0], input.look[1]);
+            gl.uniform_1_f32(p.u_hover.as_ref(), input.hover);
+            gl.uniform_3_f32_slice(p.u_wake.as_ref(), &input.wake);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         };
         unsafe {
@@ -382,9 +399,10 @@ unsafe fn build_program(gl: &glow::Context, shader_src: &str) -> Result<Program>
         Ok(shader)
     };
     let vs = compile(glow::VERTEX_SHADER, &[VERTEX_SRC], "vertex shader")?;
+    let wake = format!("uniform vec3 iWake[{}];\n", pointer::WAKE);
     let fs = compile(
         glow::FRAGMENT_SHADER,
-        &[FRAG_PREFIX, COMMON_SRC, LINE_RESET, shader_src, FRAG_SUFFIX],
+        &[FRAG_PREFIX, &wake, COMMON_SRC, LINE_RESET, shader_src, FRAG_SUFFIX],
         "fragment shader",
     )?;
     let program = gl.create_program()?;
@@ -401,6 +419,10 @@ unsafe fn build_program(gl: &glow::Context, shader_src: &str) -> Result<Program>
         u_resolution: gl.get_uniform_location(program, "iResolution"),
         u_time: gl.get_uniform_location(program, "iTime"),
         u_fade: gl.get_uniform_location(program, "iFade"),
+        u_mouse: gl.get_uniform_location(program, "iMouse"),
+        u_look: gl.get_uniform_location(program, "iLook"),
+        u_hover: gl.get_uniform_location(program, "iHover"),
+        u_wake: gl.get_uniform_location(program, "iWake"),
     })
 }
 
@@ -426,6 +448,9 @@ struct Output {
     /// the output is off or covered, so nothing is rendered in vain.
     awaiting_frame: bool,
     next_draw: Instant,
+    /// Top left corner in the compositor's global coordinates.
+    position: (i32, i32),
+    pointer: Pointer,
 }
 
 impl Output {
@@ -439,7 +464,14 @@ impl Output {
             self.surface.frame(qh, self.name); // committed by the buffer swap
             self.awaiting_frame = true;
         }
-        gfx.draw(window, scene)
+        gfx.draw(window, scene, &self.pointer)
+    }
+
+    fn track(&mut self, cursor: Option<(f32, f32)>, now: Instant) {
+        let Some(window) = &self.window else { return };
+        let (x, y) = self.position;
+        let local = cursor.map(|c| (c.0 - x as f32, c.1 - y as f32));
+        self.pointer.update(local, window.size, now);
     }
 }
 
@@ -451,13 +483,14 @@ struct App {
     shader_time: f64,
     last_draw: Instant,
     cycle: Cycle,
+    cursor: Cursor,
     /// Set by event handlers, which cannot return errors.
     error: Option<Box<dyn Error>>,
 }
 
 impl App {
     fn add_output(&mut self, registry: &WlRegistry, name: u32, version: u32, qh: &QueueHandle<App>) {
-        let wl_output: WlOutput = registry.bind(name, version.min(3), qh, ());
+        let wl_output: WlOutput = registry.bind(name, version.min(3), qh, name);
         let surface = self.compositor.create_surface(qh, ());
         let layer = self.layer_shell.get_layer_surface(
             &surface,
@@ -483,6 +516,8 @@ impl App {
             window: None,
             awaiting_frame: false,
             next_draw: Instant::now(),
+            position: (0, 0),
+            pointer: Pointer::new(Instant::now()),
         });
     }
 
@@ -538,7 +573,9 @@ impl App {
         self.last_draw = now;
         self.shader_time += dt.as_secs_f64();
         let scene = self.cycle.scene(self.shader_time);
+        let cursor = self.cursor.position();
         for out in due {
+            out.track(cursor, now);
             out.draw(&self.gfx, &scene, qh)?;
             // Keep to a steady beat unless we have fallen behind.
             out.next_draw = (out.next_draw + period).max(now);
@@ -605,6 +642,23 @@ impl Dispatch<WlCallback, u32> for App {
     }
 }
 
+impl Dispatch<WlOutput, u32> for App {
+    fn event(
+        app: &mut Self,
+        _: &WlOutput,
+        event: wl_output::Event,
+        name: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Geometry { x, y, .. } = event {
+            if let Some(out) = app.outputs.iter_mut().find(|o| o.name == *name) {
+                out.position = (x, y);
+            }
+        }
+    }
+}
+
 // Objects whose events we don't care about.
 macro_rules! ignore_events {
     ($($ty:ty),*) => {$(
@@ -613,7 +667,7 @@ macro_rules! ignore_events {
         }
     )*};
 }
-ignore_events!(WlCompositor, WlOutput, WlRegion, WlSurface, ZwlrLayerShellV1);
+ignore_events!(WlCompositor, WlRegion, WlSurface, ZwlrLayerShellV1);
 
 // ---------------------------------------------------------------------------
 // Main loop
@@ -645,6 +699,7 @@ fn run(args: &Args) -> Result<()> {
         shader_time: 0.0,
         last_draw: Instant::now(),
         cycle: Cycle::new(args.shaders.len(), args.cycle, args.fade, args.shuffle.then_some(seed)),
+        cursor: Cursor::open(),
         error: None,
     };
 

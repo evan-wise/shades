@@ -1,7 +1,8 @@
 // Night sky: point stars with a realistic spread of brightness and color
 // temperature, a dim Milky Way split by dust, and an occasional meteor. The sky
-// turns slowly back and forth about a pole below the screen. Mostly black, so
-// it is easy on OLED panels.
+// turns slowly back and forth about a pole below the screen, and shifts a little
+// against the cursor, bright stars the most, for depth. Mostly black, so it is
+// easy on OLED panels.
 
 // Density of the Milky Way at p: x is the haze, y the dust in front of it.
 vec2 milkyWay(vec2 p) {
@@ -71,17 +72,20 @@ void mainImage(out vec4 o, in vec2 fc) {
     float a = 0.35 * sin(iTime * 0.0014);
     vec2 sky = pole + mat2(cos(a), -sin(a), sin(a), cos(a)) * (uv - pole);
 
-    vec2 mw = milkyWay(sky);
+    vec2 shift = -lean();
+    vec2 far = sky + 0.004 * shift;
+
+    vec2 mw = milkyWay(sky + 0.002 * shift);
     float clear = 1.0 - 0.75 * mw.y;
     vec3 col = mix(vec3(0.020, 0.024, 0.030), vec3(0.050, 0.046, 0.046), smoothstep(0.1, -0.5, uv.y));
     col += mix(vec3(0.115, 0.118, 0.135), vec3(0.170, 0.135, 0.105), mw.x) * mw.x * clear;
 
     // The faintest stars come in two layers at an angle, which hides their grids.
     float dense = 0.12 + 0.80 * mw.x * clear;
-    vec3 stars = starLayer(sky, px, 13.0, 2.2, 0.06, 0.6, dense, 1.0);
-    stars += starLayer(mat2(0.83, 0.56, -0.56, 0.83) * sky, px, 14.0, 2.2, 0.06, 0.6, dense, 4.0);
-    stars += starLayer(sky + 7.3, px, 29.0, 3.5, 0.20, 2.0, 0.5, 2.0);
-    stars += starLayer(sky + 3.1, px, 150.0, 30.0, 0.8, 9.0, 0.5, 3.0);
+    vec3 stars = starLayer(far, px, 13.0, 2.2, 0.06, 0.6, dense, 1.0);
+    stars += starLayer(mat2(0.83, 0.56, -0.56, 0.83) * far, px, 14.0, 2.2, 0.06, 0.6, dense, 4.0);
+    stars += starLayer(sky + 0.009 * shift + 7.3, px, 29.0, 3.5, 0.20, 2.0, 0.5, 2.0);
+    stars += starLayer(sky + 0.018 * shift + 3.1, px, 150.0, 30.0, 0.8, 9.0, 0.5, 3.0);
     col += stars * mix(0.6, 1.0, clear) + meteor(uv);
     o = vec4(vignette(col, uv), 1.0);
 }

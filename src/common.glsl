@@ -27,6 +27,12 @@ vec2 centered(vec2 fc) {
     return (fc - 0.5 * iResolution.xy) / iResolution.y;
 }
 
+// The viewpoint's offset for parallax, in centered() units: it drifts after the
+// cursor, and is zero until the cursor is first seen.
+vec2 lean() {
+    return centered(iLook);
+}
+
 // Darkens the corners, and dithers by one 8-bit step so that the dark gradients
 // don't band. Meant to be the last thing applied to a color.
 vec3 vignette(vec3 col, vec2 uv) {

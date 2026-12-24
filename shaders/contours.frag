@@ -1,5 +1,6 @@
 // Topographic map of a landscape that slowly reshapes itself: contour lines
-// with every fifth one heavier, over a faint tint for elevation.
+// with every fifth one heavier, over a faint tint for elevation. A moving
+// cursor raises a small hill that the lines bend around.
 void mainImage(out vec4 o, in vec2 fc) {
     vec2 uv = centered(fc);
     float t = iTime * 0.012;
@@ -7,6 +8,9 @@ void mainImage(out vec4 o, in vec2 fc) {
     vec2 p = uv * 2.0;
     float h = 0.55 * noise(p + vec2(t, 3.0)) + 0.55 * noise(p * 1.3 + vec2(8.0, -t))
             + 0.16 * noise(p * 3.1 + vec2(-t, t)) + 0.04 * noise(p * 7.0 + t);
+
+    vec2 away = uv - centered(iMouse);
+    h += 0.07 * iHover * exp(-dot(away, away) * 40.0);
 
     float e = h * 26.0;
     float w = max(length(vec2(dFdx(e), dFdy(e))), 1e-4);  // levels per pixel

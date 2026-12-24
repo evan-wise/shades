@@ -1,4 +1,5 @@
 // Misty mountain ranges at dusk, sliding past with parallax below a low sun.
+// The cursor moves the viewpoint sideways, near ranges more than far ones.
 float ridge(float x, float seed) {
     return 0.55 * noise1(x, seed) + 0.27 * noise1(x * 2.1, seed + 20.0)
          + 0.12 * noise1(x * 4.7, seed + 40.0) + 0.06 * noise1(x * 11.0, seed + 60.0);
@@ -20,7 +21,7 @@ void mainImage(out vec4 o, in vec2 fc) {
     float open = 1.0;  // share of the pixel not covered yet
     for (int i = 5; i >= 0 && open > 0.004; i--) {
         float near = float(i) / 5.0;
-        float x = uv.x * mix(3.4, 1.5, near) + iTime * mix(0.002, 0.012, near) + float(i) * 17.0;
+        float x = (uv.x + lean().x * mix(0.004, 0.05, near)) * mix(3.4, 1.5, near) + iTime * mix(0.002, 0.012, near) + float(i) * 17.0;
         float top = mix(0.02, -0.60, near) + mix(0.20, 0.34, near) * ridge(x, float(i));
         float depth = top - uv.y;
         vec3 c = mix(mix(haze, PURPLE, 0.20) * 0.85, BG0H * 0.55, pow(near, 0.7));

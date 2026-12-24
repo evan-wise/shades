@@ -1,5 +1,6 @@
 // Slow rain on a dark pond: rings spread from random drops and bend the
-// reflection of a warm light on the far bank.
+// reflection of a warm light on the far bank. The cursor trails a faint wake
+// across the water.
 vec2 drops(vec2 p, float seed) {
     vec2 n = floor(p), slope = vec2(0.0);
     for (int j = -1; j <= 1; j++) {
@@ -19,12 +20,34 @@ vec2 drops(vec2 p, float seed) {
     return slope;
 }
 
+// Where a point of the screen (in centered() coordinates) lies on the water,
+// which is seen at an angle: farther rows are squeezed together.
+vec2 onWater(vec2 uv) {
+    float far = 1.0 / (1.25 - uv.y);
+    return vec2(uv.x * far * 2.6, far * 5.0);
+}
+
+// One spreading ring for every point of the cursor's trail.
+vec2 wake(vec2 p) {
+    vec2 slope = vec2(0.0);
+    for (int i = 0; i < iWake.length(); i++) {
+        float age = iWake[i].z;
+        if (age >= 2.8) continue;
+        vec2 v = p - onWater(centered(iWake[i].xy));
+        float d = length(v) + 1e-4;
+        float x = d - 0.55 * age;
+        float window = max(1.0 - x * x * 30.0, 0.0);
+        float fade = 1.0 - age / 2.8;
+        slope += v / d * sin(x * 34.0) * window * window * fade * fade * smoothstep(0.0, 0.2, age);
+    }
+    return slope;
+}
+
 void mainImage(out vec4 o, in vec2 fc) {
     vec2 uv = centered(fc);
-    // Look across the water: farther rows are squeezed together.
-    float far = 1.0 / (1.25 - uv.y);
-    vec2 p = vec2(uv.x * far * 2.6, far * 5.0);
+    vec2 p = onWater(uv);
     vec2 slope = drops(p, 1.0) + 0.6 * drops(p * 1.6 + 5.0, 2.0);
+    slope += 0.22 * wake(p);
     slope += 0.10 * (vec2(noise(p * 3.0 + iTime * 0.15), noise(p * 3.0 - iTime * 0.12 + 9.0)) - 0.5);
 
     vec2 r = uv + slope * vec2(0.10, 0.22);  // where the reflected ray ends up

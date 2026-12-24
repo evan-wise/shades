@@ -1,6 +1,6 @@
 // Stained glass: animated Voronoi cells (Inigo Quilez's exact-border
 // formulation), each with an accent tint, lit from its drifting seed and set in
-// dark lead.
+// dark lead. A moving cursor is a soft lamp behind the glass.
 // Seeds stay close enough to the middle of their grid cell that a cell only ever
 // borders its eight neighbors, so searching those is exact.
 vec2 seedPos(vec2 cell) {
@@ -40,6 +40,8 @@ void mainImage(out vec4 o, in vec2 fc) {
     float glass = smoothstep(0.030 - aa, 0.030 + aa, bd);
     float light = 0.30 + 0.32 * exp(-md * 2.2) + 0.10 * h;
     light += 0.16 * exp(-max(bd - 0.03, 0.0) * 22.0);  // bevel along the lead
+    vec2 away = uv - centered(iMouse);
+    light += 0.22 * iHover * exp(-dot(away, away) * 22.0);
     vec3 col = mix(BG0H * 0.6, accent(h * 6.0 + iTime * 0.02) * light, glass);
     o = vec4(vignette(col, uv), 1.0);
 }
