@@ -1,4 +1,5 @@
 // Aurora: three rayed curtains of light swaying over dark hills and a few stars.
+// A moving cursor stirs up a gentle surge in the curtains above and below it.
 void mainImage(out vec4 o, in vec2 fc) {
     vec2 uv = centered(fc);
     vec3 col = mix(vec3(0.075, 0.088, 0.092), vec3(0.030, 0.034, 0.042), smoothstep(-0.4, 0.4, uv.y));
@@ -7,6 +8,9 @@ void mainImage(out vec4 o, in vec2 fc) {
     vec2 h = hash22(floor(g));
     vec2 v = (fract(g) - mix(vec2(0.1), vec2(0.9), hash22(floor(g) + 40.0))) * 34.0;
     col += FG * step(h.x, 0.35) * (0.1 + 0.5 * h.y * h.y * h.y) * exp(-dot(v, v));
+
+    float off = uv.x - centered(iLook).x;
+    float surge = iHover * exp(-off * off * 14.0);
 
     for (int i = 0; i < 3; i++) {
         float fi = float(i);
@@ -19,11 +23,12 @@ void mainImage(out vec4 o, in vec2 fc) {
         float rays = 0.45 + 0.35 * noise1(x * 16.0 + t * 5.0, fi + 20.0)
                           + 0.20 * noise1(x * 47.0 - t * 7.0, fi + 30.0);
         float glow = smoothstep(0.15, 0.85, noise1(x * 1.3 - t * 1.7, fi + 40.0));
-        float height = 0.10 + 0.16 * rays;
+        glow = mix(glow, 1.0, 0.3 * surge);
+        float height = (0.10 + 0.16 * rays) * (1.0 + 0.35 * surge);
         float light = smoothstep(-0.035, 0.03, y) * exp(-max(y, 0.0) / height) * rays * glow;
         vec3 c = mix(AQUA, BLUE, smoothstep(0.0, 0.16, y));
         c = mix(c, PURPLE, smoothstep(0.10, 0.42, y));
-        col += c * light * (0.95 - 0.2 * fi);
+        col += c * light * (0.95 - 0.2 * fi) * (1.0 + 0.3 * surge);
     }
 
     float hill = -0.40 + 0.13 * noise1(uv.x * 2.3 + 5.0, 50.0) + 0.03 * noise1(uv.x * 9.0, 51.0)

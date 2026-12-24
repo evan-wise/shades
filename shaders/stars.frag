@@ -1,5 +1,6 @@
 // Night sky: point stars with a realistic spread of brightness and color
-// temperature, a dim Milky Way split by dust, and an occasional meteor. The sky
+// temperature, a dim Milky Way split by dust, and an occasional meteor, mostly
+// from the radiants of two showers. The sky
 // turns slowly back and forth about a pole below the screen, and shifts a little
 // against the cursor, bright stars the most, for depth. Mostly black, so it is
 // easy on OLED panels.
@@ -41,7 +42,11 @@ vec3 starLayer(vec2 p, float px, float cell, float margin, float fmin, float fma
     return starColor(hash21(id + seed + 91.0)) * (1.0 - exp(-s));
 }
 
-vec3 meteor(vec2 uv) {
+// A shower's meteors travel along parallel paths, which perspective makes
+// appear to fly out of one point among the stars: its radiant. Two showers are
+// active, one stronger, and a few sporadic meteors belong to neither. `turn`
+// is the sky's rotation about `pole`.
+vec3 meteor(vec2 uv, vec2 pole, mat2 turn) {
     const float period = 19.0;
     float slot = floor(iTime / period);
     vec2 h = hash22(vec2(slot, 3.0)), k = hash22(vec2(slot, 8.0)), m = hash22(vec2(slot, 13.0));
@@ -49,10 +54,18 @@ vec3 meteor(vec2 uv) {
     float t = (iTime - slot * period - h.x * (period - 2.0)) / life;
     if (m.x > 0.6 || t < 0.0 || t > 1.0) return vec3(0.0);  // some slots stay empty
 
-    float angle = mix(-2.7, -0.4, h.y);
-    vec2 dir = vec2(cos(angle), sin(angle));
-    vec2 start = (vec2(m.y, k.x) - 0.5) * vec2(1.3, 0.5) + vec2(0.0, 0.2) - dir * 0.2;
-    float path = mix(0.25, 0.6, k.x);
+    vec2 start = (vec2(m.y, k.x) - 0.5) * vec2(1.5, 0.7) + vec2(0.0, 0.08);
+    vec2 radiant = h.y < 0.65 ? vec2(-0.38, 0.30) : vec2(0.62, 0.16);
+    radiant = pole + (radiant - pole) * turn;  // from the sky to the screen
+    vec2 away = start - radiant;
+    if (h.y > 0.85) {  // sporadic: any direction, mostly downward
+        float angle = mix(-2.7, -0.4, fract(h.y * 37.0));
+        away = 0.8 * vec2(cos(angle), sin(angle));
+    }
+    float dist = length(away);
+    vec2 dir = away / max(dist, 1e-4);
+    // Seen nearly head-on close to the radiant, so the streaks there are short.
+    float path = clamp(dist * mix(0.35, 0.65, fract(k.x * 7.0)), 0.04, 0.55);
     vec2 pa = uv - start - dir * t * path;
     float behind = -dot(pa, dir), side = abs(dot(pa, vec2(-dir.y, dir.x)));
     float tail = path * 0.45 * min(t * 3.0, 1.0);
@@ -70,7 +83,8 @@ void mainImage(out vec4 o, in vec2 fc) {
 
     const vec2 pole = vec2(0.3, -0.9);
     float a = 0.35 * sin(iTime * 0.0014);
-    vec2 sky = pole + mat2(cos(a), -sin(a), sin(a), cos(a)) * (uv - pole);
+    mat2 turn = mat2(cos(a), -sin(a), sin(a), cos(a));
+    vec2 sky = pole + turn * (uv - pole);
 
     vec2 shift = -lean();
     vec2 far = sky + 0.004 * shift;
@@ -86,6 +100,6 @@ void mainImage(out vec4 o, in vec2 fc) {
     stars += starLayer(mat2(0.83, 0.56, -0.56, 0.83) * far, px, 14.0, 2.2, 0.06, 0.6, dense, 4.0);
     stars += starLayer(sky + 0.009 * shift + 7.3, px, 29.0, 3.5, 0.20, 2.0, 0.5, 2.0);
     stars += starLayer(sky + 0.018 * shift + 3.1, px, 150.0, 30.0, 0.8, 9.0, 0.5, 3.0);
-    col += stars * mix(0.6, 1.0, clear) + meteor(uv);
+    col += stars * mix(0.6, 1.0, clear) + meteor(uv, pole, turn);
     o = vec4(vignette(col, uv), 1.0);
 }

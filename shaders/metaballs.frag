@@ -1,6 +1,7 @@
 // Metaballs: summed inverse-square fields, tinted by whichever balls contribute
 // most and shaded like soft wax lit from above. Colors drift slowly around the
-// accent ramp.
+// accent ramp. A moving cursor adds a small drop of wax that trails after it
+// and merges with whatever it meets.
 void mainImage(out vec4 o, in vec2 fc) {
     vec2 uv = centered(fc);
     vec2 extent = vec2(0.5 * iResolution.x / iResolution.y - 0.18, 0.34);
@@ -8,11 +9,15 @@ void mainImage(out vec4 o, in vec2 fc) {
     float field = 0.0;
     vec2 grad = vec2(0.0);
     vec3 tint = vec3(0.0);
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 9; i++) {
         float fi = float(i);
         vec2 c = extent * vec2(sin(iTime * (0.071 + 0.013 * fi) + fi * 2.3),
                                cos(iTime * (0.053 + 0.011 * fi) + fi * fi * 1.9));
         float r = 0.095 + 0.035 * sin(fi * 1.7);
+        if (i == 8) {  // the cursor's drop
+            c = centered(iLook);
+            r = 0.07 * iHover;
+        }
         vec2 v = uv - c;
         float inv = 1.0 / (dot(v, v) + 1e-5);
         float d = r * r * inv;
