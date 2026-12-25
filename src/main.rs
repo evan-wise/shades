@@ -15,11 +15,13 @@
 //! throttles to --low-fps or keeps running, per --battery. SIGUSR1 toggles it
 //! at any time. It also pauses while hyprlock is running, and outputs that the
 //! compositor reports as hidden are not drawn. SIGUSR2 skips to the next shader.
+//! `shades-menu` picks a shader or holds one over a socket (see `control.rs`).
 //!
 //! Surfaces are rendered at the output's logical resolution and upscaled by
 //! the compositor, which is plenty for a wallpaper and keeps GPU cost low.
 
 mod blackhole;
+mod control;
 mod pointer;
 mod power;
 
@@ -48,6 +50,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 
 use pointer::{Cursor, Pointer};
+use control::{Control, Request};
 use power::{BatteryMode, Power};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -157,6 +160,8 @@ struct Cycle {
     next: usize,
     /// When the fade into the next shader starts (or started).
     fade_start: f64,
+    /// Stay on the current shader instead of moving on by itself.
+    held: bool,
 }
 
 impl Cycle {
@@ -173,6 +178,7 @@ impl Cycle {
             current_start: 0.0,
             next: 0,
             fade_start: interval,
+            held: false,
         };
         if let Some(seed) = seed {
             c.current = (seed >> 11) as usize % count;
@@ -201,7 +207,7 @@ impl Cycle {
     fn advance(&mut self) {
         self.current = self.next;
         self.current_start = self.fade_start;
-        self.fade_start += self.interval;
+        self.fade_start = if self.held { f64::INFINITY } else { self.fade_start + self.interval };
         self.next = self.pick();
     }
 
@@ -217,6 +223,37 @@ impl Cycle {
         }
         if animate {
             self.fade_start = t;
+        }
+    }
+
+    /// The shader being shown, or faded to.
+    fn showing(&self, t: f64) -> usize {
+        if t >= self.fade_start { self.next } else { self.current }
+    }
+
+    /// Holding lets a running fade finish; releasing starts a full interval.
+    fn hold(&mut self, held: bool, t: f64) {
+        self.held = held;
+        if t < self.fade_start {
+            self.fade_start = if held { f64::INFINITY } else { t + self.interval };
+        }
+    }
+
+    /// Switches to a particular shader, with a crossfade if animating.
+    fn select(&mut self, index: usize, t: f64, animate: bool) {
+        if t >= self.fade_start {
+            if index == self.next && animate {
+                return;
+            }
+            self.advance(); // complete the running fade first
+        }
+        if index == self.current {
+            return;
+        }
+        self.next = index;
+        self.fade_start = t;
+        if !animate {
+            self.advance();
         }
     }
 
@@ -521,6 +558,10 @@ struct App {
     last_draw: Instant,
     cycle: Cycle,
     cursor: Cursor,
+    /// Shader names (file stems), in cycle order.
+    names: Vec<String>,
+    /// Where a held shader's name is kept across restarts.
+    held_file: Option<PathBuf>,
     /// Set by event handlers, which cannot return errors.
     error: Option<Box<dyn Error>>,
 }
@@ -588,6 +629,11 @@ impl App {
     /// one frame that shows it.
     fn skip(&mut self, animate: bool, qh: &QueueHandle<App>) -> Result<()> {
         self.cycle.skip(self.shader_time, animate);
+        self.remember_held();
+        self.redraw_if_stopped(animate, qh)
+    }
+
+    fn redraw_if_stopped(&mut self, animate: bool, qh: &QueueHandle<App>) -> Result<()> {
         if !animate {
             let scene = self.cycle.scene(self.shader_time);
             for out in &mut self.outputs {
@@ -595,6 +641,60 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// Carries out a request from the control socket and returns the reply.
+    fn request(
+        &mut self,
+        request: Option<Request>,
+        animate: bool,
+        qh: &QueueHandle<App>,
+    ) -> Result<String> {
+        let t = self.shader_time;
+        match request {
+            None => return Ok("error unknown request\n".into()),
+            Some(Request::Status) => {}
+            Some(Request::Show(name)) => {
+                let Some(index) = self.names.iter().position(|n| n == name) else {
+                    return Ok("error no such shader\n".into());
+                };
+                self.cycle.select(index, t, animate);
+                self.remember_held();
+                self.redraw_if_stopped(animate, qh)?;
+            }
+            Some(Request::Hold(held)) => {
+                self.cycle.hold(held.unwrap_or(!self.cycle.held), t);
+                self.remember_held();
+            }
+        }
+        let mut reply = format!(
+            "held {}\ncycle {}\ncurrent {}\n",
+            u8::from(self.cycle.held),
+            if self.cycle.interval.is_finite() { self.cycle.interval } else { 0.0 },
+            self.names[self.cycle.showing(t)],
+        );
+        for name in &self.names {
+            reply += &format!("shader {name}\n");
+        }
+        Ok(reply)
+    }
+
+    fn remember_held(&self) {
+        let Some(path) = &self.held_file else { return };
+        let result = if self.cycle.held {
+            let name = &self.names[self.cycle.showing(self.shader_time)];
+            path.parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(path, name))
+        } else {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        };
+        if let Err(e) = result {
+            eprintln!("shades: cannot save {}: {e}", path.display());
+        }
     }
 
     /// Draws every output that is ready for its next frame.
@@ -743,8 +843,23 @@ fn run(args: &Args) -> Result<()> {
         last_draw: Instant::now(),
         cycle: Cycle::new(args.shaders.len(), args.cycle, args.fade, args.shuffle.then_some(seed)),
         cursor: Cursor::open(),
+        names: args
+            .shaders
+            .iter()
+            .map(|p| p.file_stem().unwrap_or_default().to_string_lossy().into_owned())
+            .collect(),
+        held_file: std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state")))
+            .map(|dir| dir.join("shades/held")),
         error: None,
     };
+    let held = app.held_file.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
+    if let Some(index) = held.and_then(|h| app.names.iter().position(|n| *n == h.trim())) {
+        app.cycle.select(index, 0.0, false);
+        app.cycle.hold(true, 0.0);
+    }
+    let control = Control::open();
 
     let initial: Vec<(u32, u32)> = globals.contents().with_list(|list| {
         list.iter().filter(|g| g.interface == "wl_output").map(|g| (g.name, g.version)).collect()
@@ -783,12 +898,15 @@ fn run(args: &Args) -> Result<()> {
             PollFd::new(signals.as_fd(), PollFlags::POLLIN),
         ];
         fds.extend(watcher.fd().map(|fd| PollFd::new(fd, PollFlags::POLLIN)));
+        // After the others, whose positions are used below.
+        fds.extend(control.fd().map(|fd| PollFd::new(fd, PollFlags::POLLIN)));
         match poll(&mut fds, PollTimeout::try_from(ms.ceil() as i32)?) {
             Ok(_) | Err(Errno::EINTR) => {}
             Err(e) => return Err(e.into()),
         }
         let ready = |i: usize| fds.get(i).and_then(|f| f.any()).unwrap_or(false);
-        let (wl_ready, signalled, power_ready) = (ready(0), ready(1), ready(2));
+        let (wl_ready, signalled) = (ready(0), ready(1));
+        let power_ready = watcher.fd().is_some() && ready(2);
         if wl_ready {
             guard.read()?;
         } else {
@@ -813,6 +931,17 @@ fn run(args: &Args) -> Result<()> {
                     _ => return Ok(()),
                 }
             }
+        }
+        while let Some(client) = control.accept() {
+            let mut result = Ok(());
+            control::serve(client, |request| {
+                app.request(request, animate, &qh).unwrap_or_else(|e| {
+                    let reply = format!("error {e}\n");
+                    result = Err(e);
+                    reply
+                })
+            });
+            result?;
         }
     }
 }
@@ -900,6 +1029,40 @@ mod tests {
         c.skip(4.0, true);
         c.skip(4.0, false);
         assert!(c.scene(5.0).incoming.is_none());
+    }
+
+    #[test]
+    fn holding_stops_the_cycle_until_released() {
+        let mut c = Cycle::new(3, 10.0, 2.0, None);
+        c.hold(true, 5.0);
+        assert_eq!(c.scene(500.0).current.0, 0);
+        c.hold(false, 500.0);
+        assert!(c.scene(509.0).incoming.is_none());
+        assert_eq!(c.scene(513.0).current.0, 1);
+    }
+
+    #[test]
+    fn holding_during_a_fade_keeps_the_incoming_shader() {
+        let mut c = Cycle::new(3, 10.0, 2.0, None);
+        c.hold(true, 11.0);
+        assert!(c.scene(11.0).incoming.is_some());
+        assert_eq!(c.scene(500.0).current.0, 1);
+    }
+
+    #[test]
+    fn select_fades_to_the_chosen_shader() {
+        let mut c = Cycle::new(4, 10.0, 2.0, None);
+        c.select(2, 3.0, true);
+        assert_eq!((c.showing(3.0), c.scene(4.0).incoming.unwrap().0), (2, 2));
+        c.select(3, 4.0, true); // during that fade
+        let s = c.scene(4.5);
+        assert_eq!((s.current.0, s.incoming.unwrap().0), (2, 3));
+        c.select(0, 20.0, false);
+        let s = c.scene(20.0);
+        assert_eq!((s.current.0, s.incoming), (0, None));
+        c.hold(true, 20.0);
+        c.select(1, 20.0, true);
+        assert_eq!(c.scene(900.0).current.0, 1);
     }
 
     #[test]
