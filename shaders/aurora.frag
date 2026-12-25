@@ -1,4 +1,5 @@
 // Aurora: three rayed curtains of light swaying over dark hills and a few stars.
+// It is night in every theme.
 // A moving cursor stirs up a gentle surge in the curtains above and below it.
 void mainImage(out vec4 o, in vec2 fc) {
     vec2 uv = centered(fc);
@@ -7,7 +8,7 @@ void mainImage(out vec4 o, in vec2 fc) {
     vec2 g = fc * 1080.0 / iResolution.y / 34.0;
     vec2 h = hash22(floor(g));
     vec2 v = (fract(g) - mix(vec2(0.1), vec2(0.9), hash22(floor(g) + 40.0))) * 34.0;
-    col += FG * step(h.x, 0.35) * (0.1 + 0.5 * h.y * h.y * h.y) * exp(-dot(v, v));
+    col += vec3(0.922, 0.859, 0.698) * step(h.x, 0.35) * (0.1 + 0.5 * h.y * h.y * h.y) * exp(-dot(v, v));
 
     float off = uv.x - centered(iLook).x;
     float surge = iHover * exp(-off * off * 14.0);
@@ -34,6 +35,6 @@ void mainImage(out vec4 o, in vec2 fc) {
     float hill = -0.40 + 0.13 * noise1(uv.x * 2.3 + 5.0, 50.0) + 0.03 * noise1(uv.x * 9.0, 51.0)
                + 0.006 * noise1(uv.x * 60.0, 52.0);
     float aa = 1.0 / iResolution.y;
-    col = mix(col, BG0H * 0.35, smoothstep(aa, -aa, uv.y - hill));
+    col = mix(col, vec3(0.040, 0.044, 0.045), smoothstep(aa, -aa, uv.y - hill));
     o = vec4(vignette(col, uv), 1.0);
 }

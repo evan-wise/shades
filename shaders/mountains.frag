@@ -13,7 +13,8 @@ void mainImage(out vec4 o, in vec2 fc) {
     vec3 col = mix(haze, mix(BG0H, PURPLE, 0.16), smoothstep(-0.12, 0.5, uv.y));
     float d = length(uv - vec2(0.32, 0.13));
     col += ORANGE * 0.22 * exp(-d * 5.0);
-    col = mix(col, mix(YELLOW, FG, 0.25) * 0.85, smoothstep(0.062 + aa, 0.062 - aa, d));
+    vec3 sun = LIGHT ? mix(YELLOW, vec3(1.0), 0.35) : mix(YELLOW, FG, 0.25) * 0.85;
+    col = mix(col, sun, smoothstep(0.062 + aa, 0.062 - aa, d));
 
     // Front to back, stopping at the first range that covers the pixel. Each
     // range is lighter and slower than the one in front of it.

@@ -1,17 +1,5 @@
-// Shared library prepended to every shader: the Gruvbox dark palette plus
-// noise helpers, so all wallpapers stay in one color family.
-const vec3 BG0H   = vec3(0.114, 0.125, 0.129);  // #1d2021
-const vec3 BG0    = vec3(0.157, 0.157, 0.157);  // #282828
-const vec3 BG1    = vec3(0.235, 0.220, 0.212);  // #3c3836
-const vec3 BG2    = vec3(0.314, 0.286, 0.271);  // #504945
-const vec3 FG     = vec3(0.922, 0.859, 0.698);  // #ebdbb2
-const vec3 RED    = vec3(0.800, 0.141, 0.114);  // #cc241d
-const vec3 GREEN  = vec3(0.596, 0.592, 0.102);  // #98971a
-const vec3 YELLOW = vec3(0.843, 0.600, 0.129);  // #d79921
-const vec3 BLUE   = vec3(0.271, 0.522, 0.533);  // #458588
-const vec3 PURPLE = vec3(0.694, 0.384, 0.525);  // #b16286
-const vec3 AQUA   = vec3(0.408, 0.616, 0.416);  // #689d6a
-const vec3 ORANGE = vec3(0.839, 0.365, 0.055);  // #d65d0e
+// Shared library prepended to every shader after the palette (BG0H, BG0, BG1,
+// BG2, FG, the accents and LIGHT): noise and color helpers.
 
 // Smooth, looping ramp through the accent colors. t is any float; every 1.0
 // moves to the next accent.
@@ -33,11 +21,11 @@ vec2 lean() {
     return centered(iLook);
 }
 
-// Darkens the corners, and dithers by one 8-bit step so that the dark gradients
+// Darkens the corners (only faintly in light themes), and dithers by one 8-bit step so that the dark gradients
 // don't band. Meant to be the last thing applied to a color.
 vec3 vignette(vec3 col, vec2 uv) {
     float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    return col * (1.0 - 0.25 * smoothstep(0.2, 1.3, length(uv))) + (dither - 0.5) / 255.0;
+    return col * (1.0 - (LIGHT ? 0.08 : 0.25) * smoothstep(0.2, 1.3, length(uv))) + (dither - 0.5) / 255.0;
 }
 
 // Hashes without sine (Dave Hoskins). Inputs wrap at 1024 so that they keep

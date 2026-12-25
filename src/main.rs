@@ -3,8 +3,8 @@
 //!
 //! Several shaders can be given; with `--cycle` they crossfade into one another
 //! by drawing the incoming shader over the current one with alpha blending.
-//! A shared Gruvbox palette and noise library (`common.glsl`) is prepended to
-//! every shader. Each shader file defines `void mainImage(out vec4 fragColor, in vec2 fragCoord)`
+//! A palette (--palette, else Gruvbox) and a noise library (`common.glsl`) are
+//! prepended to every shader. Each shader file defines `void mainImage(out vec4 fragColor, in vec2 fragCoord)`
 //! and may use the uniforms `iResolution` (vec3) and `iTime` (float), and for
 //! reacting to the cursor (see `pointer.rs`) `iMouse` and `iLook`
 //! (vec2, pixels), `iHover` (float, 1 while the cursor is moving) and `iWake`
@@ -19,6 +19,7 @@
 //! Surfaces are rendered at the output's logical resolution and upscaled by
 //! the compositor, which is plenty for a wallpaper and keeps GPU cost low.
 
+mod blackhole;
 mod pointer;
 mod power;
 
@@ -60,6 +61,7 @@ struct Args {
     cycle: f64,
     fade: f64,
     shuffle: bool,
+    palette: Option<PathBuf>,
 }
 
 const USAGE: &str = "usage: shades (--shader FILE)... | --shader-dir DIR  [options]
@@ -69,6 +71,7 @@ const USAGE: &str = "usage: shades (--shader FILE)... | --shader-dir DIR  [optio
       --fade SECS       crossfade duration (default 4)
       --shuffle         pick the next shader at random instead of in order
   -f, --fps N           frame rate while running (default 60)
+      --palette FILE    colors, as written by `theme` (default Gruvbox dark)
   -b, --battery MODE    on battery: pause, throttle or run (default pause)
   -l, --low-fps N       frame rate when throttled on battery (default 20)
 SIGUSR1 pauses or resumes the animation; SIGUSR2 skips to the next shader. Always pauses while hyprlock is running.";
@@ -82,6 +85,7 @@ fn parse_args() -> Result<Args> {
         cycle: 0.0,
         fade: 4.0,
         shuffle: false,
+        palette: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -102,6 +106,7 @@ fn parse_args() -> Result<Args> {
             "-c" | "--cycle" => a.cycle = number()?,
             "--fade" => a.fade = number()?,
             "--shuffle" => a.shuffle = true,
+            "--palette" => a.palette = Some(value()?.into()),
             "-f" | "--fps" => a.fps = number()?,
             "-l" | "--low-fps" => a.low_fps = number()?,
             "-b" | "--battery" => {
@@ -253,7 +258,9 @@ uniform float iHover; // fades to 0 when the cursor rests or is elsewhere
 out vec4 shades_out;
 ";
 
-/// Shared Gruvbox palette and noise helpers, prepended to every shader.
+/// Colors used without --palette.
+const DEFAULT_PALETTE: &str = include_str!("palette.glsl");
+/// Noise and color helpers, prepended to every shader.
 const COMMON_SRC: &str = include_str!("common.glsl");
 const LINE_RESET: &str = "\n#line 1\n";
 
@@ -276,6 +283,29 @@ struct Program {
     u_look: Option<glow::UniformLocation>,
     u_hover: Option<glow::UniformLocation>,
     u_wake: Option<glow::UniformLocation>,
+    uses_geodesics: bool,
+}
+
+unsafe fn upload_geodesics(gl: &glow::Context) -> Result<()> {
+    let data = blackhole::table();
+    let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    gl.bind_texture(glow::TEXTURE_2D, Some(gl.create_texture()?));
+    gl.tex_image_2d(
+        glow::TEXTURE_2D,
+        0,
+        glow::RGBA32F as i32,
+        blackhole::WIDTH as i32,
+        blackhole::HEIGHT as i32,
+        0,
+        glow::RGBA,
+        glow::FLOAT,
+        glow::PixelUnpackData::Slice(Some(&bytes)),
+    );
+    // Float textures are incomplete with the default (filtering) parameters.
+    for parameter in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+        gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, glow::NEAREST as i32);
+    }
+    Ok(())
 }
 
 struct Gfx {
@@ -291,7 +321,7 @@ struct Gfx {
 impl Gfx {
     /// Sets up EGL and compiles every shader. A shader that fails is reported
     /// and drawn as a plain background; it is an error only if none compile.
-    fn new(conn: &Connection, shader_paths: &[PathBuf]) -> Result<Self> {
+    fn new(conn: &Connection, shader_paths: &[PathBuf], palette: &str) -> Result<Self> {
         let egl = unsafe { egl::DynamicInstance::<egl::EGL1_4>::load_required() }
             .map_err(|e| format!("cannot load libEGL: {e}"))?;
         let display_ptr = conn.backend().display_ptr() as *mut c_void;
@@ -323,15 +353,20 @@ impl Gfx {
             // Gruvbox bg0, shown in place of a shader that failed to compile.
             gl.clear_color(0.157, 0.157, 0.157, 1.0);
         }
-        let mut programs = Vec::with_capacity(shader_paths.len());
+        let mut programs: Vec<Option<Program>> = Vec::with_capacity(shader_paths.len());
         for path in shader_paths {
             let src = std::fs::read_to_string(path)
                 .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            let program = unsafe { build_program(&gl, &src) };
+            let program = unsafe { build_program(&gl, palette, &src) };
             programs.push(program.map_err(|e| eprintln!("shades: {}: {e}", path.display())).ok());
         }
         if programs.iter().all(Option::is_none) {
             return Err("no shader compiled".into());
+        }
+        // Solved once, and only if a shader asks. It stays bound to unit 0,
+        // which is also every sampler's default.
+        if programs.iter().flatten().any(|p| p.uses_geodesics) {
+            unsafe { upload_geodesics(&gl)? };
         }
         Ok(Gfx { egl, display, config, context, gl, programs })
     }
@@ -388,7 +423,7 @@ impl Gfx {
     }
 }
 
-unsafe fn build_program(gl: &glow::Context, shader_src: &str) -> Result<Program> {
+unsafe fn build_program(gl: &glow::Context, palette: &str, shader_src: &str) -> Result<Program> {
     let compile = |kind, sources: &[&str], label: &str| -> Result<glow::Shader> {
         let shader = gl.create_shader(kind)?;
         gl.shader_source(shader, &sources.concat());
@@ -400,9 +435,10 @@ unsafe fn build_program(gl: &glow::Context, shader_src: &str) -> Result<Program>
     };
     let vs = compile(glow::VERTEX_SHADER, &[VERTEX_SRC], "vertex shader")?;
     let wake = format!("uniform vec3 iWake[{}];\n", pointer::WAKE);
+    let lut = blackhole::glsl_constants();
     let fs = compile(
         glow::FRAGMENT_SHADER,
-        &[FRAG_PREFIX, &wake, COMMON_SRC, LINE_RESET, shader_src, FRAG_SUFFIX],
+        &[FRAG_PREFIX, &wake, &lut, palette, COMMON_SRC, LINE_RESET, shader_src, FRAG_SUFFIX],
         "fragment shader",
     )?;
     let program = gl.create_program()?;
@@ -423,6 +459,7 @@ unsafe fn build_program(gl: &glow::Context, shader_src: &str) -> Result<Program>
         u_look: gl.get_uniform_location(program, "iLook"),
         u_hover: gl.get_uniform_location(program, "iHover"),
         u_wake: gl.get_uniform_location(program, "iWake"),
+        uses_geodesics: gl.get_uniform_location(program, "iGeodesics").is_some(),
     })
 }
 
@@ -686,7 +723,13 @@ fn run(args: &Args) -> Result<()> {
     let (globals, mut queue) = registry_queue_init::<App>(&conn)?;
     let qh = queue.handle();
 
-    let gfx = Gfx::new(&conn, &args.shaders)?;
+    // A missing palette file (theme not built yet) must not stop the wallpaper.
+    let palette = args.palette.as_ref().and_then(|path| {
+        std::fs::read_to_string(path)
+            .map_err(|e| eprintln!("shades: cannot read {}: {e}", path.display()))
+            .ok()
+    });
+    let gfx = Gfx::new(&conn, &args.shaders, palette.as_deref().unwrap_or(DEFAULT_PALETTE))?;
     let compositor: WlCompositor = globals.bind(&qh, 4..=6, ())?;
     let layer_shell: ZwlrLayerShellV1 =
         globals.bind(&qh, 1..=4, ()).map_err(|_| "compositor lacks wlr-layer-shell")?;
