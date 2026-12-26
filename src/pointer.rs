@@ -15,6 +15,8 @@ use nix::errno::Errno;
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::sys::socket::{connect, socket, AddressFamily, SockFlag, SockType, UnixAddr};
 
+use crate::motion::Spring;
+
 /// Length of the trail of recent positions; also the size of `iWake`.
 pub const WAKE: usize = 24;
 /// Seconds after which a point of the trail is forgotten (`ripples.frag`
@@ -24,6 +26,9 @@ const WAKE_LIFE: f32 = 2.8;
 const WAKE_EVERY: f32 = 0.12;
 /// Least distance between trail points, in screen heights.
 const WAKE_SPACING: f32 = 0.045;
+/// Spring frequencies (rad/s) of the two eased positions.
+const MOUSE_OMEGA: f32 = 18.0;
+const LOOK_OMEGA: f32 = 3.5;
 /// Seconds without movement before the cursor stops counting as present.
 const IDLE: f32 = 3.0;
 /// How often the cursor is asked for while nothing responds to it. Movement is
@@ -123,12 +128,12 @@ pub struct Pointer {
     updated: Instant,
     /// Eased positions (mouse, look); None (the center) until the cursor has
     /// been here.
-    eased: Option<[[f32; 2]; 2]>,
+    eased: Option<[[Spring; 2]; 2]>,
     target: [f32; 2],
     /// Last position seen on this output, to detect movement.
     seen: Option<[f32; 2]>,
     idle: f32,
-    hover: f32,
+    hover: Spring,
     wake: [Option<([f32; 2], Instant)>; WAKE],
     newest: usize,
 }
@@ -141,7 +146,7 @@ impl Pointer {
             target: [0.0; 2],
             seen: None,
             idle: IDLE,
-            hover: 0.0,
+            hover: Spring::default(),
             wake: [None; WAKE],
             newest: 0,
         }
@@ -149,7 +154,7 @@ impl Pointer {
 
     /// True when the cursor has rested for a while and nothing shows it.
     pub fn quiet(&self) -> bool {
-        self.idle >= IDLE && self.hover < 0.01
+        self.idle >= IDLE && self.hover.pos < 0.01
     }
 
     /// `cursor` is relative to the output's top left corner.
@@ -170,26 +175,27 @@ impl Pointer {
                 self.drop_wake(pos, h, now);
             }
             self.target = pos;
-            let [mouse, _] = self.eased.get_or_insert([[w / 2.0, h / 2.0]; 2]);
+            let center = [Spring::at(w / 2.0), Spring::at(h / 2.0)];
+            let [mouse, _] = self.eased.get_or_insert([center; 2]);
             // A hover effect that is invisible can start where the cursor is.
-            if self.hover < 0.01 {
-                *mouse = pos;
+            if self.hover.pos < 0.01 {
+                *mouse = pos.map(Spring::at);
             }
         }
         // Off this output, the position stays where the cursor left.
         self.seen = here;
 
         if let Some(eased) = &mut self.eased {
-            for (point, tau) in eased.iter_mut().zip([0.12, 0.6]) {
-                let k = 1.0 - (-dt / tau).exp();
+            for (point, omega) in eased.iter_mut().zip([MOUSE_OMEGA, LOOK_OMEGA]) {
                 for (v, goal) in point.iter_mut().zip(self.target) {
-                    *v += (goal - *v) * k;
+                    v.step(goal, omega, 1.0, dt);
                 }
             }
         }
         let present = here.is_some() && self.idle < IDLE;
-        let (goal, tau) = if present { (1.0, 0.4) } else { (0.0, 1.2) };
-        self.hover += (goal - self.hover) * (1.0 - (-dt / tau).exp());
+        let (goal, omega) = if present { (1.0, 6.0) } else { (0.0, 2.2) };
+        self.hover.step(goal, omega, 1.0, dt);
+        self.hover.settle(goal);
     }
 
     fn drop_wake(&mut self, pos: [f32; 2], height: f32, now: Instant) {
@@ -215,11 +221,11 @@ impl Pointer {
             }
         }
         let center = [size.0 as f32 / 2.0, size.1 as f32 / 2.0];
-        let [mouse, look] = self.eased.unwrap_or([center; 2]);
+        let [mouse, look] = self.eased.map_or([center; 2], |e| e.map(|point| point.map(|s| s.pos)));
         Uniforms {
             mouse,
             look,
-            hover: self.hover,
+            hover: self.hover.pos.clamp(0.0, 1.0),
             wake,
         }
     }

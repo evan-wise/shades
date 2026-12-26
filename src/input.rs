@@ -8,7 +8,7 @@
 //!   button, 1 a long press or right button. Unused slots have age 1e6.
 //! - `iDrag`: vec4 (x, y, dx, dy): the held position and the movement since
 //!   the last frame. Outside a drag it holds the last position with no movement.
-//! - `iPress`: 0..1, eased toward 1 while something is held down.
+//! - `iPress`: 0..1, sprung toward 1 while something is held down.
 //! - `iGesture`: vec3 (swipe velocity x, y in px/s, decaying; pinch, the
 //!   accumulated log of the scale change, decaying).
 //! - `iPan`: vec2, the offset of a drag: it follows the held pointer or finger,
@@ -16,20 +16,27 @@
 
 use std::time::Instant;
 
+use crate::motion::Spring;
+
 /// Number of recent clicks kept; also the size of `iClick`.
 pub const CLICKS: usize = 8;
-/// Seconds after which a click is no longer passed to the shaders.
-pub const CLICK_LIFE: f32 = 1.5;
+/// Seconds after which a click is no longer passed to the shaders. Each shader
+/// fades its own effect out well before this; a shorter life cut them off.
+pub const CLICK_LIFE: f32 = 20.0;
 /// Held at least this long, a press counts as a long press (kind 1).
 pub const LONG_PRESS: f32 = 0.45;
 /// Movement (px) beyond which a press is a drag and no longer a click.
 const SLOP: f32 = 8.0;
-const PRESS_TAU: f32 = 0.08;
+const PRESS_OMEGA: f32 = 20.0;
+/// How closely the gesture uniforms follow the gesture, which arrives in steps.
+const GESTURE_OMEGA: f32 = 30.0;
 const SWIPE_TAU: f32 = 0.5;
 const PINCH_TAU: f32 = 0.6;
-/// Spring that returns the pan to rest: stiffness (1/s^2) and damping (1/s).
-const PAN_STIFFNESS: f32 = 100.0;
-const PAN_DAMPING: f32 = 12.0;
+/// Spring that returns the pan to rest: frequency (rad/s) and damping ratio.
+const PAN_OMEGA: f32 = 10.0;
+const PAN_ZETA: f32 = 0.6;
+/// Smoothing of the drag's speed, which the pan keeps when let go.
+const VELOCITY_TAU: f32 = 0.04;
 
 /// Least time between frames' decay steps; like the shader clock, nothing
 /// should jump after a stall.
@@ -91,11 +98,12 @@ pub struct Input {
     delta: [f32; 2],
     /// The movement that the last `frame` closed, for this frame's uniforms.
     step: [f32; 2],
-    press: f32,
+    press: Spring,
     swipe: [f32; 2],
     pinch: f32,
-    pan: [f32; 2],
-    pan_velocity: [f32; 2],
+    /// What the shaders see of swipe x, y and pinch.
+    gesture: [Spring; 3],
+    pan: [Spring; 2],
 }
 
 impl Input {
@@ -109,11 +117,11 @@ impl Input {
             last: [0.0; 2],
             delta: [0.0; 2],
             step: [0.0; 2],
-            press: 0.0,
+            press: Spring::default(),
             swipe: [0.0; 2],
             pinch: 0.0,
-            pan: [0.0; 2],
-            pan_velocity: [0.0; 2],
+            gesture: [Spring::default(); 3],
+            pan: [Spring::default(); 2],
         }
     }
 
@@ -192,26 +200,33 @@ impl Input {
         self.time = t;
         let decay = |tau: f32| (-dt / tau).exp();
         let target = if self.held.is_some() { 1.0 } else { 0.0 };
-        self.press += (target - self.press) * (1.0 - decay(PRESS_TAU));
+        self.press.step(target, PRESS_OMEGA, 1.0, dt);
+        self.press.settle(target);
         self.swipe = self.swipe.map(|v| v * decay(SWIPE_TAU));
         self.pinch *= decay(PINCH_TAU);
+        for (spring, goal) in self.gesture.iter_mut().zip([self.swipe[0], self.swipe[1], self.pinch]) {
+            spring.step(goal, GESTURE_OMEGA, 1.0, dt);
+        }
         self.step = std::mem::take(&mut self.delta);
         for i in 0..2 {
+            let reach = limit[i].abs().max(1.0);
+            let pan = &mut self.pan[i];
             if self.held.is_some() {
-                self.pan[i] += self.step[i];
+                // A rubber band: the farther out, the less the pan follows.
+                let outward = self.step[i] * pan.pos > 0.0;
+                let give = if outward { (1.0 - (pan.pos / reach).powi(2)).max(0.0) } else { 1.0 };
+                let moved = self.step[i] * give;
+                pan.pos += moved;
                 if dt > 0.0 {
-                    self.pan_velocity[i] = self.step[i] / dt;
+                    pan.vel += (moved / dt - pan.vel) * (1.0 - decay(VELOCITY_TAU));
                 }
             } else {
-                // A damped spring, starting at the speed of the release.
-                let accel = -PAN_STIFFNESS * self.pan[i] - PAN_DAMPING * self.pan_velocity[i];
-                self.pan_velocity[i] += accel * dt;
-                self.pan[i] += self.pan_velocity[i] * dt;
+                // Carries on at the speed of the release, then returns.
+                pan.step(0.0, PAN_OMEGA, PAN_ZETA, dt);
+                pan.settle(0.0);
             }
-            let reach = limit[i].abs();
-            if self.pan[i].abs() > reach {
-                self.pan[i] = reach.copysign(self.pan[i]);
-                self.pan_velocity[i] = 0.0;
+            if pan.pos.abs() > reach {
+                *pan = Spring::at(reach.copysign(pan.pos));
             }
         }
     }
@@ -234,9 +249,9 @@ impl Input {
         Uniforms {
             clicks,
             drag: [at[0], at[1], delta[0], delta[1]],
-            press: self.press,
-            gesture: [self.swipe[0], self.swipe[1], self.pinch],
-            pan: self.pan,
+            press: self.press.pos.clamp(0.0, 1.0),
+            gesture: self.gesture.map(|s| s.pos),
+            pan: self.pan.map(|s| s.pos),
         }
     }
 }
@@ -261,14 +276,14 @@ mod tests {
             i.motion([100.0 + 5000.0, 100.0]);
             now += Duration::from_millis(16);
             i.frame(now, [300.0, 200.0]);
-            assert!(i.pan[0].abs() <= 300.0 + 1e-3, "pan {}", i.pan[0]);
+            assert!(i.pan[0].pos.abs() <= 300.0 + 1e-3, "pan {}", i.pan[0].pos);
         }
         i.release(now);
         for _ in 0..200 {
             now += Duration::from_millis(16);
             i.frame(now, [300.0, 200.0]);
-            assert!(i.pan[0].abs() <= 300.0 + 1e-3);
-            assert!(i.pan[0].is_finite());
+            assert!(i.pan[0].pos.abs() <= 300.0 + 1e-3);
+            assert!(i.pan[0].pos.is_finite());
         }
     }
 
@@ -316,7 +331,7 @@ mod tests {
         let t1 = run(&mut i, t0, 40); // ~0.64 s
         i.release(t1);
         assert_eq!(i.uniforms(t1).clicks[0][3], 1.0);
-        let later = run(&mut i, t1, 120); // 2 s on
+        let later = run(&mut i, t1, (CLICK_LIFE * 62.5) as u32 + 10);
         assert!(i.uniforms(later).clicks.iter().all(|c| c[2] == 1e6));
     }
 
@@ -419,10 +434,15 @@ mod tests {
         i.pinch(2.0);
         i.pinch(0.5); // back where it started
         i.pinch(f32::NAN); // ignored
-        assert!(i.uniforms(t0).gesture[2].abs() < 1e-6);
+        assert!(i.pinch.abs() < 1e-6);
         i.pinch(2.0);
-        assert!((i.uniforms(t0).gesture[2] - 2f32.ln()).abs() < 1e-6);
-        let later = run(&mut i, t0, 300);
+        assert!((i.pinch - 2f32.ln()).abs() < 1e-6);
+        // The uniform follows within a few frames, not in one step.
+        let t1 = run(&mut i, t0, 1);
+        let first = i.uniforms(t1).gesture[2];
+        let t2 = run(&mut i, t1, 8);
+        assert!(first > 0.0 && first < i.uniforms(t2).gesture[2]);
+        let later = run(&mut i, t2, 300);
         assert!(i.uniforms(later).gesture[2].abs() < 0.01);
     }
 }

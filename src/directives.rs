@@ -4,8 +4,9 @@
 //! - `// @scale 0.5`: render at this fraction of the output, which the
 //!   compositor stretches back up (needs wp_viewporter; else full size).
 //! - `// @fps 30`: frame rate cap for this shader.
-//! - `// @state scale=4 steps=8 [fmt=32]`: a simulation state at 1/4 of the
-//!   output, `steps` passes per frame; `fmt=32` for RGBA32F, else RGBA16F.
+//! - `// @state scale=4 steps=8 [fmt=32] [rate=30]`: a simulation state at 1/4
+//!   of the output, `steps` passes per tick and `rate` ticks a second (default
+//!   60), whatever the frame rate; `fmt=32` for RGBA32F, else RGBA16F.
 //! - `// @state size=384x8 steps=1 [fmt=32]`: the same at a fixed size.
 //! - `// @points n=384 k=8 [blend=alpha]`: draws n*k points after the image,
 //!   added to it, or blended over it with `blend=alpha`.
@@ -13,6 +14,8 @@
 /// Limits, so that a shader cannot ask for more GPU memory or work than a
 /// wallpaper should take. The shipped shaders are far inside them.
 pub const MAX_STEPS: u32 = 64;
+pub const MAX_RATE: u32 = 240;
+const DEFAULT_RATE: u32 = 60;
 pub const MAX_DIVIDE: u32 = 64;
 pub const MAX_STATE_SIDE: i32 = 4096;
 pub const MAX_STATE_TEXELS: i64 = 1 << 21;
@@ -32,6 +35,8 @@ pub struct Directives {
 pub struct State {
     pub size: StateSize,
     pub steps: u32,
+    /// Ticks (of `steps` passes) per second.
+    pub rate: u32,
     /// RGBA32F rather than RGBA16F.
     pub full: bool,
 }
@@ -103,6 +108,8 @@ fn value<'a>(args: &[&'a str], key: &str) -> Option<&'a str> {
 
 fn state(args: &[&str]) -> Option<State> {
     let steps = value(args, "steps").map_or(Some(1), |v| v.parse().ok().filter(|&n| (1..=MAX_STEPS).contains(&n)))?;
+    let rate = value(args, "rate")
+        .map_or(Some(DEFAULT_RATE), |v| v.parse().ok().filter(|&n| (1..=MAX_RATE).contains(&n)))?;
     let full = match value(args, "fmt") {
         None | Some("16") => false,
         Some("32") => true,
@@ -124,7 +131,7 @@ fn state(args: &[&str]) -> Option<State> {
         }
         _ => return None,
     };
-    Some(State { size, steps, full })
+    Some(State { size, steps, rate, full })
 }
 
 fn points(args: &[&str]) -> Option<Points> {
@@ -163,9 +170,12 @@ mod tests {
     #[test]
     fn reads_both_kinds_of_state() {
         let scaled = parse("// @state scale=4 steps=8\n").unwrap().state.unwrap();
-        assert_eq!(scaled, State { size: StateSize::Divide(4), steps: 8, full: false });
+        assert_eq!(scaled, State { size: StateSize::Divide(4), steps: 8, rate: 60, full: false });
         let fixed = parse("// @state size=384x8 steps=1 fmt=32\n").unwrap().state.unwrap();
-        assert_eq!(fixed, State { size: StateSize::Fixed(384, 8), steps: 1, full: true });
+        assert_eq!(fixed, State { size: StateSize::Fixed(384, 8), steps: 1, rate: 60, full: true });
+        let slow = parse("// @state scale=4 rate=30\n").unwrap().state.unwrap();
+        assert_eq!(slow.rate, 30);
+        assert!(parse("// @state scale=4 rate=0\n").is_err());
         assert!(parse("// @state steps=1\n").is_err());
         assert!(parse("// @state scale=2 size=4x4\n").is_err());
         assert!(parse("// @state scale=2 fmt=8\n").is_err());

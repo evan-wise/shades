@@ -89,6 +89,7 @@ uniform vec2 iSun;         // side (-1 left to 1 right), sine of elevation
 uniform vec3 iMoon;        // the same, and the phase (0 new, 0.5 full)
 uniform sampler2D iState;  // previous simulation state
 uniform int iStep;         // 0 on a state's first pass
+uniform float iBlend;      // where this frame is between the last two ticks, 0..1
 uniform int iPN;           // point count
 out vec4 shades_out;
 {lut}",
@@ -152,6 +153,7 @@ struct Locations {
     sun: Option<glow::UniformLocation>,
     moon: Option<glow::UniformLocation>,
     step: Option<glow::UniformLocation>,
+    blend: Option<glow::UniformLocation>,
     pn: Option<glow::UniformLocation>,
 }
 
@@ -175,6 +177,7 @@ impl Locations {
             sun: at("iSun"),
             moon: at("iMoon"),
             step: at("iStep"),
+            blend: at("iBlend"),
             pn: at("iPN"),
         }
     }
@@ -212,6 +215,56 @@ struct Sim {
     cur: Target,
     next: Target,
     step: i32,
+    ticker: Ticker,
+}
+
+/// Most ticks made up in one frame; a longer gap is skipped, not replayed.
+const MAX_TICKS: u32 = 4;
+
+/// Turns frame times into simulation ticks at a fixed rate. It rounds to the
+/// nearest tick, so that the jitter of frame times does not make a simulation
+/// running at the frame rate step twice and then not at all.
+#[derive(Clone, Copy, Default)]
+struct Ticker {
+    /// The last frame's time; None before the first.
+    last: Option<f64>,
+    /// Ticks owed, in (-0.5, 0.5) between frames.
+    owed: f64,
+}
+
+impl Ticker {
+    /// The number of ticks to run for a frame at `time`, and how far the frame
+    /// is from the tick before the last one (0) to the last one (1).
+    fn advance(&mut self, time: f64, rate: f64) -> (u32, f32) {
+        let ticks = match self.last.replace(time) {
+            // The first frame, or the clock started over.
+            // Starting between two ticks keeps a simulation at half the frame
+            // rate away from the rounding edge.
+            None => {
+                self.owed = 0.25;
+                1
+            }
+            Some(last) if time < last => 1,
+            Some(last) => {
+                self.owed += (time - last) * rate;
+                let due = (self.owed + 0.5).floor().max(0.0);
+                self.owed -= due;
+                if due > f64::from(MAX_TICKS) {
+                    self.owed = 0.0;
+                    MAX_TICKS
+                } else {
+                    due as u32
+                }
+            }
+        };
+        (ticks, self.blend())
+    }
+
+    /// How far the last frame is from the tick before the last one (0) to the
+    /// last one (1).
+    fn blend(&self) -> f32 {
+        (self.owed + 0.5).clamp(0.0, 1.0) as f32
+    }
 }
 
 enum Slot {
@@ -261,6 +314,7 @@ struct Frame {
     time: f32,
     fade: f32,
     step: i32,
+    blend: f32,
     /// Pass pixels per logical pixel, for positions.
     scale: [f32; 2],
 }
@@ -268,7 +322,7 @@ struct Frame {
 impl Frame {
     fn new(res: (i32, i32), logical: (i32, i32), time: f32, fade: f32) -> Self {
         let scale = [res.0 as f32 / logical.0 as f32, res.1 as f32 / logical.1 as f32];
-        Frame { res, logical, time, fade, step: 0, scale }
+        Frame { res, logical, time, fade, step: 0, blend: 1.0, scale }
     }
 }
 
@@ -588,6 +642,15 @@ impl Gfx {
         }
     }
 
+    /// Compiles one shader that hasn't been tried; false once all have.
+    pub fn warm(&mut self) -> bool {
+        let pending = self.slots.iter().position(|s| matches!(s, Slot::Pending));
+        if let Some(idx) = pending {
+            self.ensure(idx);
+        }
+        pending.is_some()
+    }
+
     /// The compiled shader `idx`, if it compiled.
     pub fn program(&self, idx: usize) -> Option<Program> {
         match self.slots.get(idx)? {
@@ -639,8 +702,15 @@ impl Gfx {
     fn draw_frame(&mut self, window: &mut Window, view: View, scene: &Scene, inputs: &Inputs) -> Result<()> {
         self.make_current(window.surface)?;
         self.ensure(scene.current.0);
-        // The window is as large as the current shader renders; the compositor stretches it.
-        let size = self.render_size(scene.current.0, view);
+        // The window is as large as the current shader renders; the compositor
+        // stretches it. In a fade it is as large as the sharper of the two, so
+        // that the incoming one doesn't sharpen all at once when the fade ends.
+        let mut size = self.render_size(scene.current.0, view);
+        if let Some((next, ..)) = scene.incoming {
+            self.ensure(next);
+            let other = self.render_size(next, view);
+            size = (size.0.max(other.0), size.1.max(other.1));
+        }
         if window.size != size {
             window.native.resize(size.0, size.1, 0, 0);
             window.size = size;
@@ -679,8 +749,8 @@ impl Gfx {
         }
         self.forget(|(output, idx)| *output != view.key || indices.contains(idx));
         for &(idx, time, _) in &shown {
-            if let Some(spec) = self.program(idx).and_then(|p| p.dir.state) {
-                self.step_sim((view.key, idx), view.logical, time, inputs, spec.steps)?;
+            if self.program(idx).is_some_and(|p| p.dir.state.is_some()) {
+                self.run_sim((view.key, idx), view.logical, time, inputs)?;
             }
         }
         let (dest_fbo, dest_size) = dest;
@@ -697,9 +767,12 @@ impl Gfx {
                 }
                 continue;
             };
-            let frame = Frame::new(res, view.logical, time, fade);
+            let mut frame = Frame::new(res, view.logical, time, fade);
             let scratch = if res == dest_size { None } else { Some(self.scratch(res)?) };
             let state = self.sims.get(&(view.key, idx));
+            if let Some(sim) = state {
+                frame.blend = sim.ticker.blend();
+            }
             unsafe {
                 match scratch {
                     None => {
@@ -717,6 +790,16 @@ impl Gfx {
             }
         }
         Ok(())
+    }
+
+    /// Runs the ticks of a simulation that are due at `time`.
+    fn run_sim(&mut self, key: (u32, usize), logical: (i32, i32), time: f32, inputs: &Inputs) -> Result<()> {
+        let Some(spec) = self.program(key.1).and_then(|p| p.dir.state) else { return Ok(()) };
+        // Creates the state, if there is none yet at this size.
+        self.step_sim(key, logical, time, inputs, 0)?;
+        let Some(sim) = self.sims.get_mut(&key) else { return Ok(()) };
+        let (ticks, _) = sim.ticker.advance(f64::from(time), f64::from(spec.rate));
+        self.step_sim(key, logical, time, inputs, ticks * spec.steps)
     }
 
     /// Runs `steps` passes of shader `idx`'s simulation for the output `key`.
@@ -750,7 +833,7 @@ impl Gfx {
                     (glow::RGBA16F, glow::HALF_FLOAT, glow::LINEAR)
                 };
                 let make = || unsafe { target(&self.gl, size, internal, ty, filter, glow::REPEAT) };
-                Sim { cur: make()?, next: make()?, step: 0 }
+                Sim { cur: make()?, next: make()?, step: 0, ticker: Ticker::default() }
             }
         };
         for _ in 0..steps {
@@ -761,7 +844,7 @@ impl Gfx {
                 gl.active_texture(glow::TEXTURE1);
                 gl.bind_texture(glow::TEXTURE_2D, Some(sim.cur.tex));
                 gl.disable(glow::BLEND);
-                let frame = Frame { res: size, logical, time, fade: 1.0, step: sim.step, scale };
+                let frame = Frame { res: size, logical, time, fade: 1.0, step: sim.step, blend: 1.0, scale };
                 self.set_frame(&pass, frame, inputs, 0);
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
             }
@@ -823,6 +906,7 @@ impl Gfx {
         gl.uniform_1_f32(u.time.as_ref(), f.time);
         gl.uniform_1_f32(u.fade.as_ref(), f.fade);
         gl.uniform_1_i32(u.step.as_ref(), f.step);
+        gl.uniform_1_f32(u.blend.as_ref(), f.blend);
         gl.uniform_1_i32(u.pn.as_ref(), count);
         let p = &inputs.pointer;
         gl.uniform_2_f32(u.mouse.as_ref(), p.mouse[0] * kx, p.mouse[1] * ky);
@@ -968,6 +1052,38 @@ mod tests {
     /// scale). The palette is `SHADES_RENDER_PALETTE` if given.
     /// Needs EGL_PLATFORM=surfaceless. Run with `cargo test -- --ignored`.
     #[test]
+    fn a_simulation_ticks_evenly_through_jittery_frames() {
+        for (rate, pattern) in [(60.0, &[1u32][..]), (30.0, &[1, 0])] {
+            let mut ticker = Ticker::default();
+            ticker.advance(0.0, rate);
+            let ticks: Vec<u32> = (1..240)
+                .map(|f| {
+                    let jitter = if f % 3 == 0 { 0.0015 } else { -0.0007 };
+                    ticker.advance(f64::from(f) / 60.0 + jitter, rate).0
+                })
+                .collect();
+            let total: u32 = ticks.iter().sum();
+            assert!((f64::from(total) - 239.0 * rate / 60.0).abs() <= 1.0, "{rate}: {total}");
+            if rate == 60.0 {
+                assert!(ticks.iter().all(|&t| t == pattern[0]), "{ticks:?}");
+            } else {
+                assert!(ticks.windows(2).all(|w| w[0] + w[1] == 1), "{ticks:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_half_rate_simulation_blends_halfway_between_ticks() {
+        let mut ticker = Ticker::default();
+        let blends: Vec<f32> = (0..6).map(|f| ticker.advance(f64::from(f) / 60.0, 30.0).1).collect();
+        for w in blends.windows(2) {
+            assert!(((w[1] - w[0]).abs() - 0.5).abs() < 1e-3, "{blends:?}");
+        }
+        // A long stall is skipped rather than replayed.
+        assert_eq!(ticker.advance(100.0, 30.0).0, MAX_TICKS);
+    }
+
+    #[test]
     #[ignore]
     fn renders_every_shader() {
         let dir = std::env::var_os("SHADES_RENDER")
@@ -1038,8 +1154,8 @@ mod tests {
         let view = View { key: 0, logical, scaling: false };
         let inputs = Inputs::rest(logical);
         let dest = unsafe { target(&gfx.gl, logical, glow::RGBA8, glow::UNSIGNED_BYTE, glow::LINEAR, glow::CLAMP_TO_EDGE).unwrap() };
-        let scene = Scene { current: (0, 1.0), incoming: None };
         for frame in 1..=2u8 {
+            let scene = Scene { current: (0, 1.0 + f32::from(frame) / 60.0), incoming: None };
             gfx.compose(view, (Some(dest.fbo), logical), &scene, &inputs).unwrap();
             let mut px = [0u8; 4];
             unsafe {
@@ -1051,6 +1167,94 @@ mod tests {
             assert!((px[0] as i32 - want).abs() <= 1, "frame {frame}: red {} want {want}", px[0]);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Looks for snaps: replays a tap, a long press and a drag into every shader
+    /// at 60 fps, and measures how much the *effect* of the input (the frame
+    /// with it minus the frame without) changes from one frame to the next. A
+    /// smooth effect changes a little at a time; one that is cut off shows as a
+    /// single large step. Simulations are left out: they are chaotic.
+    /// Needs EGL_PLATFORM=surfaceless; run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn input_effects_do_not_snap() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders");
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "frag"))
+            .filter(|p| !std::fs::read_to_string(p).unwrap().contains("// @state"))
+            .collect();
+        paths.sort();
+        if let Ok(only) = std::env::var("SHADES_PROBE") {
+            paths.retain(|p| only.split(',').any(|n| p.file_stem().unwrap() == n));
+        }
+        let egl = unsafe { egl::DynamicInstance::<egl::EGL1_4>::load_required() }.unwrap();
+        let display = unsafe { egl.get_display(egl::DEFAULT_DISPLAY) }.unwrap();
+        let mut gfx = Gfx::setup(egl, display, egl::PBUFFER_BIT, &paths, DEFAULT_PALETTE).unwrap();
+        let logical = (320, 200);
+        let view = View { key: 0, logical, scaling: false };
+        let dest = unsafe { target(&gfx.gl, logical, glow::RGBA8, glow::UNSIGNED_BYTE, glow::LINEAR, glow::CLAMP_TO_EDGE).unwrap() };
+        let render = |gfx: &mut Gfx, idx: usize, time: f32, inputs: &Inputs| {
+            gfx.compose(view, (Some(dest.fbo), logical), &Scene { current: (idx, time), incoming: None }, inputs).unwrap();
+            let mut px = vec![0u8; (logical.0 * logical.1 * 4) as usize];
+            unsafe {
+                gfx.gl.read_pixels(0, 0, logical.0, logical.1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
+            }
+            px
+        };
+        let mut worst_overall = Vec::new();
+        for idx in 0..paths.len() {
+            gfx.ensure(idx);
+            let name = paths[idx].file_stem().unwrap().to_string_lossy().into_owned();
+            for scenario in ["tap", "hold", "drag"] {
+                let start = Instant::now();
+                let mut input = input::Input::new(start);
+                let rest = Inputs::rest(logical);
+                let mut before: Option<Vec<i16>> = None;
+                let (mut worst, mut at, mut peak) = (0.0f64, 0.0, 0.0f64);
+                for f in 0..600u32 {
+                    let secs = f64::from(f) / 60.0;
+                    let now = start + Duration::from_secs_f64(secs);
+                    let from = [140.0, 90.0];
+                    if f == 30 {
+                        input.press(from, now, false);
+                    }
+                    if scenario == "drag" && (31..60).contains(&f) {
+                        input.motion([from[0] + (f - 30) as f32 * 3.0, from[1] + (f - 30) as f32]);
+                    }
+                    let up = match scenario { "tap" => 33, "hold" => 90, _ => 60 };
+                    if f == up {
+                        input.release(now);
+                    }
+                    input.frame(now, [160.0, 100.0]);
+                    let inputs = Inputs { pointer: Pointer::new(start).uniforms(logical, start), events: input.uniforms(now), sky: rest.sky };
+                    let time = 20.0 + secs as f32;
+                    let with = render(&mut gfx, idx, time, &inputs);
+                    let without = render(&mut gfx, idx, time, &rest);
+                    let effect: Vec<i16> = with.iter().zip(&without).map(|(a, b)| i16::from(*a) - i16::from(*b)).collect();
+                    // Mean change over the busiest hundredth of the picture, so
+                    // that a small effect counts as much as a wide one.
+                    let top = |v: &mut Vec<u16>| {
+                        v.sort_unstable_by(|a, b| b.cmp(a));
+                        let n = v.len() / 100;
+                        v[..n].iter().map(|&x| f64::from(x)).sum::<f64>() / n as f64
+                    };
+                    peak = peak.max(top(&mut effect.iter().map(|x| x.unsigned_abs()).collect()));
+                    if let Some(before) = before.as_ref().filter(|_| f > up + 1) {
+                        let step = top(&mut effect.iter().zip(before).map(|(a, b)| a.abs_diff(*b)).collect());
+                        if step > worst {
+                            (worst, at) = (step, secs - f64::from(up) / 60.0);
+                        }
+                    }
+                    before = Some(effect);
+                }
+                eprintln!("{name:<13}{scenario:<6} effect {peak:6.1}  largest step {worst:6.1} at {at:4.2} s after release");
+                worst_overall.push((worst, format!("{name} {scenario}")));
+            }
+        }
+        worst_overall.sort_by(|a, b| b.0.total_cmp(&a.0));
+        eprintln!("worst: {:?}", &worst_overall[..worst_overall.len().min(8)]);
     }
 
     /// Writes RGBA rows (bottom row first, as GL reads them) as a PNG, via python.

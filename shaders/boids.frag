@@ -1,6 +1,5 @@
-// @state size=2048x72 steps=1 fmt=32
+// @state size=2048x72 steps=1 fmt=32 rate=30
 // @points n=2049 k=79 blend=alpha
-// @fps 30
 // Murmuration: 2048 birds in three depth layers on a torus. Each bird aligns and
 // coheres with its own layer and separates up close. Every 40 s the flock gathers
 // toward a point and swirls about it for 12 s. A hawk crosses every 45 s and the
@@ -26,6 +25,13 @@ vec2 turbulence(vec2 p, float t) {
     vec2 q = p / 260.0 + vec2(t * 0.04, -t * 0.03);
     return vec2(noise(q + vec2(0.0, 0.03)) - noise(q - vec2(0.0, 0.03)),
                 noise(q - vec2(0.03, 0.0)) - noise(q + vec2(0.03, 0.0))) * 16.0;
+}
+
+// Bird or particle i as it was `row` ticks ago, carried on toward the tick after
+// by the part of a tick this frame is past it, so that it moves at any frame rate.
+vec2 past(int i, int row) {
+    vec2 older = pfetch(i, min(row + 1, RP - 1)).xy;
+    return older + wd(older, pfetch(i, row).xy) * iBlend;
 }
 
 // The hawk crosses the screen on a random line every 45 s and is seen for 7 s.
@@ -102,21 +108,25 @@ void mainState(out vec4 s, in vec2 fc) {
         float dl = length(dh);
         if (dl < 170.0) acc -= dh / (dl + 1e-3) * 1500.0 * (1.0 - dl / 170.0);
     }
-    if (iHover > 0.05) {
+    // The cursor lures; a press turns it gradually into a hawk.
+    if (iHover > 0.0) {
         vec2 dm = wd(x, iMouse);
         float dl = length(dm);
-        if (iPress > 0.5) {
-            if (dl < 170.0 && dl > 0.1) acc -= dm / dl * 900.0 * (1.0 - dl / 170.0);
-        } else if (dl < 200.0 && dl > 0.1) {
-            acc += dm / dl * 60.0 * (1.0 - dl / 200.0) * iHover;
-        }
+        if (dl < 200.0 && dl > 0.1) acc += dm / dl * 60.0 * (1.0 - dl / 200.0) * iHover * (1.0 - iPress);
     }
+    if (iPress > 0.0) {
+        vec2 dm = wd(x, iDrag.xy);
+        float dl = length(dm);
+        if (dl < 170.0 && dl > 0.1) acc -= dm / dl * 900.0 * (1.0 - dl / 170.0) * iPress;
+    }
+    // A click startles: a push of 240 px/s in all, spread over a quarter second
+    // so that no frame rate can miss it.
     for (int k = 0; k < 8; k++) {
         vec4 cl = iClick[k];
-        if (cl.z > 0.02) continue;
+        if (cl.z >= 0.25) continue;
         vec2 dc = wd(cl.xy, x);
         float dl = length(dc);
-        if (dl < 180.0 && dl > 0.1) v += dc / dl * 240.0 * (1.0 - dl / 180.0);
+        if (dl < 180.0 && dl > 0.1) acc += dc / dl * 1500.0 * sin(cl.z * 12.566) * (1.0 - dl / 180.0);
     }
     acc += 0.8 * iGesture.xy;
     v += acc * DT;
@@ -135,6 +145,7 @@ void mainPoint(in int i, in int r, out vec2 p, out vec4 col, out float sz) {
         return;
     }
     vec4 h = pfetch(i, 0);
+    vec2 here = past(i, 0);
     float z = depth(i);
     float ang = atan(h.w, h.z);
     // Colour follows heading through the accents; each bird is a little off.
@@ -142,13 +153,13 @@ void mainPoint(in int i, in int r, out vec2 p, out vec4 col, out float sz) {
     if (LIGHT) c = mix(c, FG, 0.3);         // light themes need ink
     float bright = mix(0.45, 1.0, z);
     if (r == KH) {   // halo: soft additive-looking glow around the bird
-        p = h.xy;
+        p = here;
         col = vec4(c, 0.12 * bright);
         sz = 13.0 * mix(0.6, 1.0, z);
         return;
     }
     int row = r / 2;
-    vec2 a = pfetch(i, row).xy, b = pfetch(i, row + 1).xy;
+    vec2 a = past(i, row), b = past(i, row + 1);
     // A step across the screen edge is a wrap, not flight: don't draw through it.
     float hide = step(0.5, abs(a.x - b.x) / iOutRes.x + abs(a.y - b.y) / iOutRes.y);
     p = mix(a, b, 0.5 * float(r & 1) * (1.0 - hide));

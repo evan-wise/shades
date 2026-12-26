@@ -1,6 +1,5 @@
-// @state size=2048x72 steps=1 fmt=32
+// @state size=2048x72 steps=1 fmt=32 rate=30
 // @points n=2048 k=41 blend=alpha
-// @fps 30
 // Particle Life: 2048 particles of five kinds. Each kind attracts or repels every
 // other kind at a distance, from a rule table that is redrawn every 120 s, so the
 // clusters that form reorganise into new shapes. Same-kind attraction keeps the
@@ -23,6 +22,13 @@ vec4 pfetch(int i, int r) { return texelFetch(iState, ivec2(i, r), 0); }
 vec2 wd(vec2 a, vec2 b) { vec2 L = iOutRes.xy; vec2 d = b - a; return d - L * floor(d / L + 0.5); }
 float depth(int i) { return mix(0.35, 1.0, hash21(vec2(float(i), 2.3))); }
 int kind(int i) { return int(hash21(vec2(float(i), 9.1)) * float(SPECIES)) % SPECIES; }
+
+// Bird or particle i as it was `row` ticks ago, carried on toward the tick after
+// by the part of a tick this frame is past it, so that it moves at any frame rate.
+vec2 past(int i, int row) {
+    vec2 older = pfetch(i, min(row + 1, RP - 1)).xy;
+    return older + wd(older, pfetch(i, row).xy) * iBlend;
+}
 
 // Attraction (positive) or repulsion (negative) between two kinds, redrawn per epoch.
 // Symmetric, so that forces balance and no cluster drifts off the screen.
@@ -85,17 +91,19 @@ void mainState(out vec4 s, in vec2 fc) {
     vec2 ds = wd(x, st);
     float dsl = length(ds);
     if (dsl < 90.0) acc -= ds / (dsl + 1e-3) * 500.0 * (1.0 - dsl / 90.0);
-    if (iHover > 0.05) {
-        vec2 dm = wd(x, iMouse);
+    // The cursor attracts; a press turns that gradually into repulsion.
+    if (iHover > 0.0 || iPress > 0.0) {
+        vec2 dm = wd(x, iPress > 0.0 ? iDrag.xy : iMouse);
         float dl = length(dm);
-        if (dl < 120.0 && dl > 0.1) acc += dm / dl * 150.0 * iHover * (1.0 - dl / 120.0) * (iPress > 0.5 ? -2.0 : 1.0);
+        if (dl < 120.0 && dl > 0.1) acc += dm / dl * 150.0 * mix(iHover, -2.0, iPress) * (1.0 - dl / 120.0);
     }
+    // A click scatters, over a quarter second so that no frame rate can miss it.
     for (int k = 0; k < 8; k++) {
         vec4 cl = iClick[k];
-        if (cl.z > 0.02) continue;
+        if (cl.z >= 0.25) continue;
         vec2 dc = wd(cl.xy, x);
         float dl = length(dc);
-        if (dl < 120.0 && dl > 0.1) v -= dc / dl * 160.0 * (1.0 - dl / 120.0);
+        if (dl < 120.0 && dl > 0.1) acc -= dc / dl * 1300.0 * sin(cl.z * 12.566) * (1.0 - dl / 120.0);
     }
     acc += 0.8 * iGesture.xy;
     v = (v + acc * DT) * 0.93;
@@ -107,6 +115,7 @@ void mainState(out vec4 s, in vec2 fc) {
 
 void mainPoint(in int i, in int r, out vec2 p, out vec4 col, out float sz) {
     vec4 h = pfetch(i, 0);
+    vec2 here = past(i, 0);
     float z = depth(i);
     int sp = kind(i);
     vec3 c = sp == 0 ? BLUE : sp == 1 ? AQUA : sp == 2 ? YELLOW : sp == 3 ? ORANGE : PURPLE;
@@ -115,19 +124,20 @@ void mainPoint(in int i, in int r, out vec2 p, out vec4 col, out float sz) {
     // Light themes need ink: the colours are pulled toward the foreground.
     if (LIGHT) c = mix(c, FG, 0.3);
     if (r == KH) {   // halo
-        p = h.xy;
+        p = here;
         col = vec4(c, 0.2 * bright);
         sz = 16.0 * mix(0.6, 1.0, z);
         return;
     }
-    p = pfetch(i, r).xy;
+    p = past(i, r);
     if (r == 0) {
         col = vec4(mix(c, FG, 0.35), bright);
         sz = 5.0 * mix(0.6, 1.0, z);
         return;
     }
     float t = float(r) / float(KH);
-    float hide = step(0.5, abs(p.x - pfetch(i, r - 1).x) / iOutRes.x + abs(p.y - pfetch(i, r - 1).y) / iOutRes.y);
+    vec2 ahead = past(i, r - 1);
+    float hide = step(0.5, abs(p.x - ahead.x) / iOutRes.x + abs(p.y - ahead.y) / iOutRes.y);
     col = vec4(c, 0.5 * bright * (1.0 - t) * (1.0 - t) * (1.0 - hide));
     sz = mix(3.4, 1.4, t) * mix(0.6, 1.0, z);
 }

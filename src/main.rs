@@ -29,6 +29,8 @@ mod control;
 mod directives;
 mod gfx;
 mod input;
+mod motion;
+mod pacing;
 mod pointer;
 mod power;
 mod seat;
@@ -45,10 +47,10 @@ use nix::sys::signal::{SigSet, Signal};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
-    wl_callback::{self, WlCallback}, wl_compositor::WlCompositor, wl_output::{self, WlOutput},
+    wl_callback::{self, WlCallback}, wl_compositor::WlCompositor, wl_output::{self, WlOutput}, wl_region::WlRegion,
     wl_registry::{self, WlRegistry}, wl_surface::WlSurface,
 };
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
@@ -58,6 +60,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 use control::{Control, Request};
 use gfx::{Gfx, Inputs, View, Window, DEFAULT_PALETTE};
 use input::Input;
+use pacing::Tempo;
 use pointer::{Cursor, Pointer};
 use power::{BatteryMode, Power};
 use seat::Seat;
@@ -185,6 +188,9 @@ fn shader_clock(secs: f64) -> f32 {
     (secs % CLOCK_WRAP) as f32
 }
 
+/// Seconds in which a running fade finishes when another switch is asked for.
+const RUSH: f64 = 0.4;
+
 /// Decides when to crossfade between shaders. Driven by shader time, so
 /// pausing or throttling never skips ahead.
 struct Cycle {
@@ -197,8 +203,14 @@ struct Cycle {
     current: usize,
     current_start: f64,
     next: usize,
-    /// When the fade into the next shader starts (or started).
+    /// When the fade into the next shader starts (or started), and how long it
+    /// takes. A hurried fade moves both, so that its progress doesn't jump.
     fade_start: f64,
+    span: f64,
+    /// When the next shader's clock starts.
+    born: f64,
+    /// Asked for during a fade: faded to as soon as that one ends.
+    pending: Option<usize>,
     /// Stay on the current shader instead of moving on by itself.
     held: bool,
 }
@@ -217,18 +229,21 @@ impl Cycle {
             current_start: 0.0,
             next: 0,
             fade_start: interval,
+            span: fade,
+            born: interval,
+            pending: None,
             held: false,
         };
         if let Some(seed) = seed {
             c.current = (seed >> 11) as usize % count;
         }
-        c.next = c.pick();
+        c.next = c.pick(c.current);
         c
     }
 
-    /// The shader to show after the current one; never the same one again
-    /// unless it is the only one.
-    fn pick(&mut self) -> usize {
+    /// The shader to show after `from`; never the same one again unless it is
+    /// the only one.
+    fn pick(&mut self, from: usize) -> usize {
         let step = match &mut self.rng {
             Some(rng) if self.count > 1 => {
                 // xorshift64
@@ -239,73 +254,111 @@ impl Cycle {
             }
             _ => 1,
         };
-        (self.current + step) % self.count
+        (from + step) % self.count
+    }
+
+    /// Starts a fade into `next` at `t`.
+    fn begin(&mut self, t: f64) {
+        (self.fade_start, self.born, self.span) = (t, t, self.fade);
     }
 
     /// Makes the next shader current. Its clock started with its fade.
     fn advance(&mut self) {
         self.current = self.next;
-        self.current_start = self.fade_start;
-        self.fade_start = if self.held { f64::INFINITY } else { self.fade_start + self.interval };
-        self.next = self.pick();
+        self.current_start = self.born;
+        match self.pending.take().filter(|&p| p != self.current) {
+            Some(pending) => {
+                self.next = pending;
+                self.begin(self.fade_start + self.span);
+            }
+            None => {
+                let due = if self.held { f64::INFINITY } else { self.born + self.interval };
+                self.begin(due);
+                self.next = self.pick(self.current);
+            }
+        }
+    }
+
+    /// Finishes a running fade within RUSH seconds.
+    fn hurry(&mut self, t: f64) {
+        let done = (t - self.fade_start) / self.span;
+        if (1.0 - done) * self.span > RUSH {
+            self.span = RUSH / (1.0 - done);
+            self.fade_start = t - done * self.span;
+        }
     }
 
     /// Leaves the current shader early: with a crossfade, or at once if
-    /// nothing is animating. Skipping again during a fade completes it first.
+    /// nothing is animating. Skipping during a fade hurries it and then fades on.
     fn skip(&mut self, t: f64, animate: bool) {
         if self.count < 2 {
             return;
         }
-        if !animate || t >= self.fade_start {
-            self.fade_start = self.fade_start.min(t);
+        let fading = t >= self.fade_start;
+        if !animate {
+            self.pending = None;
+            if !fading {
+                self.begin(t);
+            }
             self.advance();
-        }
-        if animate {
-            self.fade_start = t;
+        } else if fading {
+            self.hurry(t);
+            let from = self.pending.unwrap_or(self.next);
+            self.pending = Some(self.pick(from));
+        } else {
+            self.begin(t);
         }
     }
 
     /// The shader being shown, or faded to.
     fn showing(&self, t: f64) -> usize {
-        if t >= self.fade_start { self.next } else { self.current }
+        if t >= self.fade_start { self.pending.unwrap_or(self.next) } else { self.current }
     }
 
     /// Holding lets a running fade finish; releasing starts a full interval.
     fn hold(&mut self, held: bool, t: f64) {
         self.held = held;
         if t < self.fade_start {
-            self.fade_start = if held { f64::INFINITY } else { t + self.interval };
+            let due = if held { f64::INFINITY } else { t + self.interval };
+            self.begin(due);
         }
     }
 
     /// Switches to a particular shader, with a crossfade if animating.
     fn select(&mut self, index: usize, t: f64, animate: bool) {
         if t >= self.fade_start {
-            if index == self.next && animate {
+            if animate {
+                if index == self.next {
+                    self.pending = None;
+                } else if Some(index) != self.pending {
+                    self.hurry(t);
+                    self.pending = Some(index);
+                }
                 return;
             }
+            self.pending = None;
             self.advance(); // complete the running fade first
         }
         if index == self.current {
             return;
         }
         self.next = index;
-        self.fade_start = t;
+        self.begin(t);
         if !animate {
             self.advance();
         }
     }
 
     fn scene(&mut self, t: f64) -> Scene {
-        while t >= self.fade_start + self.fade {
+        while t >= self.fade_start + self.span {
             self.advance();
         }
         let fading = t - self.fade_start;
         Scene {
             current: (self.current, shader_clock(t - self.current_start)),
-            incoming: (fading >= 0.0).then(|| {
-                let x = fading / self.fade;
-                (self.next, fading as f32, (x * x * (3.0 - 2.0 * x)) as f32)
+            incoming: (t >= self.fade_start).then(|| {
+                let x = fading / self.span;
+                (self.next, shader_clock(t - self.born), (x * x * (3.0 - 2.0 * x)) as f32)
             }),
         }
     }
@@ -330,7 +383,12 @@ struct Output {
     /// The compositor has yet to ask for another frame. It doesn't ask while
     /// the output is off or covered, so nothing is rendered in vain.
     awaiting_frame: bool,
+    /// Earliest time to draw.
     next_draw: Instant,
+    /// How long to let pass after the next frame callback.
+    wait: Duration,
+    /// The display's refresh rate in Hz.
+    refresh: f64,
     /// Top left corner in the compositor's global coordinates.
     position: (i32, i32),
     pointer: Pointer,
@@ -382,6 +440,9 @@ struct App {
     gfx: Gfx,
     shader_time: f64,
     last_draw: Instant,
+    tempo: Tempo,
+    /// When to compile the next shader that hasn't been; None once all have.
+    warm_at: Option<Instant>,
     cycle: Cycle,
     cursor: Cursor,
     /// Last cursor query, and when it was made.
@@ -429,6 +490,8 @@ impl App {
             window: None,
             awaiting_frame: false,
             next_draw: now,
+            wait: Duration::ZERO,
+            refresh: 60.0,
             position: (0, 0),
             pointer: Pointer::new(now),
             input: Input::new(now),
@@ -457,6 +520,12 @@ impl App {
         let scaling = self.scaling();
         let Some(out) = self.outputs.iter_mut().find(|o| o.name == name) else { return Ok(()) };
         out.size = (w, h);
+        // Nothing shows through a wallpaper: tell the compositor, which can
+        // then skip what is beneath and blending.
+        let opaque = self.compositor.create_region(qh, ());
+        opaque.add(0, 0, w, h);
+        out.surface.set_opaque_region(Some(&opaque));
+        opaque.destroy();
         if let Some(viewport) = &out.viewport {
             viewport.set_destination(w, h);
         }
@@ -542,28 +611,32 @@ impl App {
     }
 
     /// Draws every output that is ready for its next frame, at `fps` at most
-    /// (less if the shader on screen asks for less).
-    fn draw_due(&mut self, fps: f64, qh: &QueueHandle<App>) -> Result<()> {
+    /// (less if the shader on screen asks for less). While not `running`, time
+    /// slows to a stop.
+    fn draw_due(&mut self, fps: f64, running: bool, qh: &QueueHandle<App>) -> Result<()> {
         let now = Instant::now();
         let due: Vec<usize> = (0..self.outputs.len())
             .filter(|&i| self.outputs[i].ready() && self.outputs[i].next_draw <= now)
             .collect();
-        if due.is_empty() {
-            return Ok(());
-        }
+        let Some(&first) = due.first() else { return Ok(()) };
         let fps = fps.min(self.gfx.fps_cap(&self.cycle.scene(self.shader_time)));
-        let period = Duration::from_secs_f64(1.0 / fps);
+        let period = 1.0 / fps;
         // Time advances only while we are rendering: a pause or a long stall
         // must not make the animation jump.
-        let dt = now.duration_since(self.last_draw).min(period.max(Duration::from_millis(100)));
+        let dt = if self.tempo.stopped() {
+            period
+        } else {
+            now.duration_since(self.last_draw).as_secs_f64().min(period.max(0.1))
+        };
+        let dt = pacing::snap_step(dt, self.outputs[first].refresh);
         self.last_draw = now;
-        self.shader_time += dt.as_secs_f64();
+        self.shader_time += dt * self.tempo.advance(running, dt);
         let scene = self.cycle.scene(self.shader_time);
         // A cursor that something responds to is asked for every frame; otherwise
         // every QUIET_EVERY is enough to notice it moving.
         let moving = due.iter().any(|&i| !self.outputs[i].pointer.quiet());
         let every = if moving && self.gfx.responds_to_pointer(&scene) {
-            Duration::from_millis(15)
+            Duration::ZERO
         } else {
             pointer::QUIET_EVERY
         };
@@ -580,10 +653,20 @@ impl App {
             let out = &mut self.outputs[i];
             out.track(cursor, now);
             out.draw(&mut self.gfx, &scene, qh, scaling, now)?;
-            // Keep to a steady beat unless we have fallen behind.
-            out.next_draw = (out.next_draw + period).max(now);
+            out.wait = pacing::wait_after_callback(fps, out.refresh);
+            // Until the callback says when. The floor only stops a compositor
+            // that calls back at once from spinning the GPU.
+            out.next_draw = now + Duration::from_secs_f64(0.5 / fps);
         }
         Ok(())
+    }
+
+    /// Compiles one more shader ahead of its turn, so that no fade stutters.
+    fn warm(&mut self) {
+        let now = Instant::now();
+        if self.warm_at.is_some_and(|at| at <= now) {
+            self.warm_at = self.gfx.warm().then(|| now + Duration::from_millis(100));
+        }
     }
 }
 
@@ -645,6 +728,7 @@ impl Dispatch<WlCallback, u32> for App {
     ) {
         if let Some(out) = app.outputs.iter_mut().find(|o| o.name == *name) {
             out.awaiting_frame = false;
+            out.next_draw = out.next_draw.max(Instant::now() + out.wait);
         }
     }
 }
@@ -658,10 +742,16 @@ impl Dispatch<WlOutput, u32> for App {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Geometry { x, y, .. } = event {
-            if let Some(out) = app.outputs.iter_mut().find(|o| o.name == *name) {
-                out.position = (x, y);
+        let Some(out) = app.outputs.iter_mut().find(|o| o.name == *name) else { return };
+        match event {
+            wl_output::Event::Geometry { x, y, .. } => out.position = (x, y),
+            // Refresh is in mHz, and 0 if unknown.
+            wl_output::Event::Mode { flags: WEnum::Value(flags), refresh, .. }
+                if flags.contains(wl_output::Mode::Current) && refresh > 0 =>
+            {
+                out.refresh = f64::from(refresh) / 1000.0;
             }
+            _ => {}
         }
     }
 }
@@ -674,7 +764,7 @@ macro_rules! ignore_events {
         }
     )*};
 }
-ignore_events!(WlCompositor, WlSurface, ZwlrLayerShellV1, WpViewporter, WpViewport);
+ignore_events!(WlCompositor, WlRegion, WlSurface, ZwlrLayerShellV1, WpViewporter, WpViewport);
 
 // ---------------------------------------------------------------------------
 // Main loop
@@ -716,6 +806,8 @@ fn run(args: &Args) -> Result<()> {
         gfx,
         shader_time: 0.0,
         last_draw: Instant::now(),
+        tempo: Tempo::default(),
+        warm_at: Some(Instant::now() + Duration::from_secs(1)),
         cycle: Cycle::new(names.len(), args.cycle, args.fade, args.shuffle.then_some(seed)),
         cursor: Cursor::open(),
         cursor_asked: None,
@@ -754,15 +846,18 @@ fn run(args: &Args) -> Result<()> {
         if let Some(e) = app.error.take() {
             return Err(e);
         }
-        if animate {
+        // A pause takes a moment: frames go on until time has come to rest.
+        let drawing = animate || !app.tempo.stopped();
+        if drawing {
             let fps = if power.throttled() { args.low_fps } else { args.fps };
-            app.draw_due(fps, &qh)?;
+            app.draw_due(fps, animate, &qh)?;
+            app.warm();
         }
         queue.flush()?;
         let Some(guard) = queue.prepare_read() else { continue };
 
         // Wake for the next frame or the next periodic check.
-        let next_draw = app.outputs.iter().filter(|o| animate && o.ready()).map(|o| o.next_draw).min();
+        let next_draw = app.outputs.iter().filter(|o| drawing && o.ready()).map(|o| o.next_draw).min();
         let wake = next_draw.map_or(next_check, |t| t.min(next_check));
         let ms = wake.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
         let mut fds = vec![
@@ -912,7 +1007,22 @@ mod tests {
         assert_eq!((s.current.0, s.incoming.unwrap().0), (1, 2));
         assert_eq!(c.scene(14.9).current.0, 2);
         assert!(c.scene(14.9).incoming.is_none());
-        assert!(c.scene(15.1).incoming.is_some());
+        assert!(c.scene(15.5).incoming.is_some());
+    }
+
+    #[test]
+    fn skipping_during_a_fade_hurries_it_without_a_jump() {
+        let mut c = Cycle::new(3, 10.0, 4.0, None);
+        c.skip(4.0, true);
+        let before = c.scene(5.0).incoming.unwrap();
+        c.skip(5.0, true);
+        let after = c.scene(5.0).incoming.unwrap();
+        assert_eq!((before.0, before.1), (after.0, after.1));
+        assert!((before.2 - after.2).abs() < 1e-6, "{before:?} {after:?}");
+        assert_eq!(c.showing(5.0), 2);
+        let next = c.scene(5.0 + RUSH + 0.01);
+        assert_eq!((next.current.0, next.incoming.unwrap().0), (1, 2));
+        assert!(next.incoming.unwrap().2 < 0.01);
     }
 
     #[test]

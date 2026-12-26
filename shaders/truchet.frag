@@ -7,12 +7,11 @@
 // fades. Pinch zooms the tiles in or out, and a swipe pushes the scroll.
 
 // Turn of the tile at p under a tap's ripple, in half turns: the front turns each
-// tile over as it passes, then the ripple turns it back.
+// tile over as it passes, and a moment later it turns back. Each tile runs on the
+// time since the front reached it, so none is cut off part way.
 float flipAt(vec2 p, vec2 tap, float age) {
-    if (age < 0.0 || age > 4.0) return 0.0;
-    float d = length(floor(p) + 0.5 - tap);
-    float passed = smoothstep(0.0, 1.0, (3.2 * age - d) / 1.2);
-    return passed * (1.0 + smoothstep(0.8, 1.6, age)) * smoothstep(0.0, 0.05, age);
+    float since = age - length(floor(p) + 0.5 - tap) / 3.2;
+    return smoothstep(0.0, 0.45, since) + smoothstep(0.7, 1.5, since);
 }
 
 void mainImage(out vec4 o, in vec2 fc) {
