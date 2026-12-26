@@ -19,8 +19,7 @@ use crate::motion::Spring;
 
 /// Length of the trail of recent positions; also the size of `iWake`.
 pub const WAKE: usize = 24;
-/// Seconds after which a point of the trail is forgotten (`ripples.frag`
-/// fades its rings out within this).
+/// Seconds after which a point of the trail is forgotten.
 const WAKE_LIFE: f32 = 2.8;
 /// Least time between trail points, so that the trail outlasts WAKE_LIFE.
 const WAKE_EVERY: f32 = 0.12;
