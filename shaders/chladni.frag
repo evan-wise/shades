@@ -66,21 +66,21 @@ void mainImage(out vec4 o, in vec2 fc) {
     col = mix(col, BG1, 0.5 * smoothstep(0.2, 1.4, abs(f)));
 
     // Sand: a grain in each small square that has one. Likely near a line,
-    // rare elsewhere, and out there it is thrown to a new place as the plate rings.
+    // rare elsewhere, and out there it trembles as the plate rings.
     vec3 sand = mix(FG, accent(iTime * 0.02 + f * 0.15), 0.35);
     vec2 px = fc * iOutRes.y / iResolution.y;
     float bed = exp(-away * away / 120.0);
+    float ring = mod(iTime, 628.3185307);  // whole turns for whole rates
     for (int layer = 0; layer < 2; layer++) {
-        if (bed < 0.01 && layer == 1) break;  // bare plate: one layer of strays will do
         vec2 at = px / (3.6 + float(layer) * 1.3) + float(layer) * 17.3;
         vec2 cell = floor(at);
         float lot = hash21(cell + 31.0 * float(layer));
-        float loose = step(lot, 0.035) * (1.0 - bed);
-        float hop = loose * floor(mod(iTime, 600.0) * 9.0 + lot * 40.0);
-        vec2 seat = 0.25 + 0.5 * hash22(cell + hop * vec2(0.37, 0.71));
+        float loose = step(lot, 0.06) * (1.0 - bed);
+        vec2 seat = 0.3 + 0.4 * hash22(cell);
+        seat += 0.22 * loose * vec2(sin(ring * 23.0 + lot * 900.0), cos(ring * 17.0 + lot * 700.0));
         float size = 0.24 + 0.2 * hash21(cell + 5.0);
         // Each grain comes and goes smoothly as the figure moves under it.
-        float there = max(smoothstep(lot - 0.12, lot + 0.02, bed), loose * 0.6);
+        float there = max(smoothstep(lot, lot + 0.14, bed * 1.14), loose * 0.55);
         float grain = 1.0 - smoothstep(size - 0.12, size + 0.12, length(fract(at) - seat));
         col = mix(col, sand * (0.75 + 0.35 * hash21(cell + 2.0)), grain * there * 0.8);
     }
