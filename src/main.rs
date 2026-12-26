@@ -32,6 +32,7 @@ mod input;
 mod pointer;
 mod power;
 mod seat;
+mod sky;
 
 use std::error::Error;
 use std::os::fd::AsFd;
@@ -352,6 +353,7 @@ impl Output {
         let inputs = Inputs {
             pointer: self.pointer.uniforms(self.size, now),
             events: self.input.uniforms(now),
+            sky: sky::now(),
         };
         if !gfx.draw(window, View { key: self.name, logical: self.size, scaling }, scene, &inputs)? {
             // No buffer swap, so commit the frame request or it is never answered.

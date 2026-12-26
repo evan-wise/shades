@@ -21,6 +21,7 @@ use wayland_egl::WlEglSurface;
 use crate::blackhole;
 use crate::directives::{self, Directives, StateSize};
 use crate::input;
+use crate::sky;
 use crate::pointer::{self, Pointer, WAKE};
 use crate::{Result, Scene};
 
@@ -84,6 +85,8 @@ uniform vec4 iDrag;        // held x, y; movement dx, dy since the last frame
 uniform float iPress;      // 1 while held
 uniform vec3 iGesture;     // swipe velocity x, y; pinch log-scale
 uniform vec2 iPan;         // drag offset with inertia, springs back to 0
+uniform vec2 iSun;         // side (-1 left to 1 right), sine of elevation
+uniform vec3 iMoon;        // the same, and the phase (0 new, 0.5 full)
 uniform sampler2D iState;  // previous simulation state
 uniform int iStep;         // 0 on a state's first pass
 uniform int iPN;           // point count
@@ -146,6 +149,8 @@ struct Locations {
     press: Option<glow::UniformLocation>,
     gesture: Option<glow::UniformLocation>,
     pan: Option<glow::UniformLocation>,
+    sun: Option<glow::UniformLocation>,
+    moon: Option<glow::UniformLocation>,
     step: Option<glow::UniformLocation>,
     pn: Option<glow::UniformLocation>,
 }
@@ -167,6 +172,8 @@ impl Locations {
             press: at("iPress"),
             gesture: at("iGesture"),
             pan: at("iPan"),
+            sun: at("iSun"),
+            moon: at("iMoon"),
             step: at("iStep"),
             pn: at("iPN"),
         }
@@ -235,13 +242,14 @@ pub struct View {
 pub struct Inputs {
     pub pointer: pointer::Uniforms,
     pub events: input::Uniforms,
+    pub sky: sky::Sky,
 }
 
 impl Inputs {
     /// Cursor away, nothing pressed.
     pub fn rest(logical: (i32, i32)) -> Self {
         let now = std::time::Instant::now();
-        Inputs { pointer: Pointer::new(now).uniforms(logical, now), events: input::Uniforms::default() }
+        Inputs { pointer: Pointer::new(now).uniforms(logical, now), events: input::Uniforms::default(), sky: sky::now() }
     }
 }
 
@@ -839,6 +847,10 @@ impl Gfx {
         let g = e.gesture;
         gl.uniform_3_f32(u.gesture.as_ref(), g[0] * kx, g[1] * ky, g[2]);
         gl.uniform_2_f32(u.pan.as_ref(), e.pan[0] * kx, e.pan[1] * ky);
+        let [sx, sy] = inputs.sky.sun;
+        gl.uniform_2_f32(u.sun.as_ref(), sx, sy);
+        let [mx, my, phase] = inputs.sky.moon;
+        gl.uniform_3_f32(u.moon.as_ref(), mx, my, phase);
     }
 
     /// The image, drawn into the bound target. `state` is the shader's simulation, if any.
