@@ -619,7 +619,12 @@ impl App {
             .filter(|&i| self.outputs[i].ready() && self.outputs[i].next_draw <= now)
             .collect();
         let Some(&first) = due.first() else { return Ok(()) };
-        let fps = fps.min(self.gfx.fps_cap(&self.cycle.scene(self.shader_time)));
+        let scene = self.cycle.scene(self.shader_time);
+        let mut fps = fps.min(self.gfx.fps_cap(&scene));
+        let now_busy = |out: &Output| !out.pointer.quiet() && self.gfx.responds_to_pointer(&scene) || out.input.uniforms(now).busy();
+        if !due.iter().any(|&i| now_busy(&self.outputs[i])) {
+            fps = fps.min(self.gfx.idle_cap(&scene));
+        }
         let period = 1.0 / fps;
         // Time advances only while we are rendering: a pause or a long stall
         // must not make the animation jump.

@@ -664,6 +664,13 @@ impl Gfx {
         self.shown(scene).filter_map(|i| self.program(i)?.dir.fps).fold(f64::INFINITY, f64::min)
     }
 
+    /// The frame-rate cap while nothing is happening. A crossfade is something
+    /// happening, so only a lone shader can ask for less than usual.
+    pub fn idle_cap(&self, scene: &Scene) -> f64 {
+        let lone = scene.incoming.is_none().then(|| self.program(scene.current.0)).flatten();
+        lone.and_then(|p| p.dir.idle).unwrap_or(f64::INFINITY)
+    }
+
     /// Whether a shader in `scene` responds to the cursor.
     pub fn responds_to_pointer(&self, scene: &Scene) -> bool {
         self.shown(scene).any(|i| self.program(i).is_some_and(|p| p.pointer))

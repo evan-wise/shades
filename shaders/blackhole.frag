@@ -1,4 +1,5 @@
 // @scale 0.75
+// @idle 30
 // A Schwarzschild black hole with a thin accretion disk, seen from just above
 // the disk's plane. The light paths are exact (solved in blackhole.rs and read
 // from iGeodesics), so the far side of the disk arches over the shadow, its

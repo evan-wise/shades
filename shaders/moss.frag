@@ -1,4 +1,5 @@
 // @state scale=3 steps=2
+// @idle 30
 // Moss on the contour map. Spores settle at random and spread along the contour
 // lines, where the ground is level enough to hold them. Moss off the lines dies
 // back as the ground tilts away, so the green bands creep along the lines as the

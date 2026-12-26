@@ -1,4 +1,5 @@
 // @scale 0.75
+// @idle 30
 // Night sky: point stars with a realistic spread of brightness and color
 // temperature, a dim Milky Way split by dust, and an occasional meteor, mostly
 // from the radiants of two showers. The sky turns slowly back and forth about a

@@ -1,4 +1,5 @@
 // @state scale=10 steps=1 fmt=32 rate=24
+// @idle 30
 // A circuit board that routes itself, as a cellular automaton with one cell per
 // ten pixels. Chips are set down and their pins send out traces, side by side,
 // that run straight, jog at 45 degrees, branch, keep clear of one another and

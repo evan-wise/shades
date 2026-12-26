@@ -81,6 +81,19 @@ impl Default for Uniforms {
     }
 }
 
+/// Seconds after a click during which its effect still counts as activity.
+const BUSY_AFTER_CLICK: f32 = 3.0;
+
+impl Uniforms {
+    /// Whether input is still visibly acting on the wallpaper.
+    pub fn busy(&self) -> bool {
+        self.press > 0.01
+            || self.pan.iter().chain(&self.gesture[..2]).any(|v| v.abs() > 0.5)
+            || self.gesture[2].abs() > 0.005
+            || self.clicks.iter().any(|c| c[2] < BUSY_AFTER_CLICK)
+    }
+}
+
 /// The age of a click slot that holds no click.
 pub const UNUSED_AGE: f32 = 1e6;
 
@@ -263,6 +276,20 @@ fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_while_input_still_shows() {
+        let rest = Uniforms::default();
+        assert!(!rest.busy());
+        let click = |age| {
+            let mut u = Uniforms::default();
+            u.clicks[0] = [1.0, 1.0, age, 0.0];
+            u.busy()
+        };
+        assert!(click(0.0) && !click(BUSY_AFTER_CLICK + 1.0));
+        assert!(Uniforms { press: 1.0, ..Uniforms::default() }.busy());
+        assert!(Uniforms { pan: [-40.0, 0.0], ..Uniforms::default() }.busy());
+    }
     use std::time::Duration;
 
     #[test]

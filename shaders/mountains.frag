@@ -1,4 +1,5 @@
 // @scale 0.5
+// @idle 30
 // Eroded mountain ranges sliding past with parallax below drifting clouds,
 // under the sky of the local time and season: the sun rises and sets when and as
 // high as it does outside, and the moon (in its phase) and stars follow. The

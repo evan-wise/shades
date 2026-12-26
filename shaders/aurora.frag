@@ -1,4 +1,5 @@
 // @scale 0.5
+// @idle 30
 // Aurora: three rayed curtains of light swaying over dark hills and a few stars.
 // It is night in every theme. A moving cursor stirs up a gentle surge in the
 // curtains above and below it.

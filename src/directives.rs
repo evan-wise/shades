@@ -4,6 +4,7 @@
 //! - `// @scale 0.5`: render at this fraction of the output, which the
 //!   compositor stretches back up (needs wp_viewporter; else full size).
 //! - `// @fps 30`: frame rate cap for this shader.
+//! - `// @idle 30`: a lower cap for while no one is interacting with it.
 //! - `// @state scale=4 steps=8 [fmt=32] [rate=30]`: a simulation state at 1/4
 //!   of the output, `steps` passes per tick and `rate` ticks a second (default
 //!   60), whatever the frame rate; `fmt=32` for RGBA32F, else RGBA16F.
@@ -27,6 +28,7 @@ pub struct Directives {
     /// Render size as a fraction of the output.
     pub scale: f32,
     pub fps: Option<f64>,
+    pub idle: Option<f64>,
     pub state: Option<State>,
     pub points: Option<Points>,
 }
@@ -59,7 +61,7 @@ pub struct Points {
 
 impl Default for Directives {
     fn default() -> Self {
-        Directives { scale: 1.0, fps: None, state: None, points: None }
+        Directives { scale: 1.0, fps: None, idle: None, state: None, points: None }
     }
 }
 
@@ -79,12 +81,12 @@ pub fn parse(src: &str) -> Result<Directives, String> {
                     return Err(bad());
                 }
             }
-            "fps" => {
+            "fps" | "idle" => {
                 let fps: f64 = one(&args).and_then(|v| v.parse().ok()).ok_or_else(bad)?;
                 if !(fps > 0.0 && fps.is_finite()) {
                     return Err(bad());
                 }
-                d.fps = Some(fps);
+                *(if name == "fps" { &mut d.fps } else { &mut d.idle }) = Some(fps);
             }
             "state" => d.state = Some(state(&args).ok_or_else(bad)?),
             "points" => d.points = Some(points(&args).ok_or_else(bad)?),
@@ -162,6 +164,7 @@ mod tests {
     fn reads_scale_and_fps() {
         let d = parse("// @scale 0.5\n// @fps 30\n").unwrap();
         assert_eq!((d.scale, d.fps), (0.5, Some(30.0)));
+        assert_eq!(parse("// @idle 24\n").unwrap().idle, Some(24.0));
         assert!(parse("// @scale 0\n").is_err());
         assert!(parse("// @scale 1.5\n").is_err());
         assert!(parse("// @fps -3\n").is_err());
