@@ -5,6 +5,7 @@
 //!     status                    what is showing, and every shader
 //!     show NAME                 switch to a shader
 //!     hold on|off|toggle        stay on the current shader, or resume cycling
+//!     night toggle              night colors off, or back on
 //!
 //! The reply is the status after the request, or a line starting with `error`.
 
@@ -22,6 +23,7 @@ pub enum Request<'a> {
     Show(&'a str),
     /// None toggles.
     Hold(Option<bool>),
+    Night,
 }
 
 pub fn parse(line: &str) -> Option<Request<'_>> {
@@ -33,6 +35,7 @@ pub fn parse(line: &str) -> Option<Request<'_>> {
         ("hold", "on") => Some(Request::Hold(Some(true))),
         ("hold", "off") => Some(Request::Hold(Some(false))),
         ("hold", "toggle") => Some(Request::Hold(None)),
+        ("night", "toggle") => Some(Request::Night),
         _ => None,
     }
 }

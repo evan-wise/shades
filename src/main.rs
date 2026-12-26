@@ -14,22 +14,26 @@
 //! battery (the last frame stays on screen) and resumes on AC, or on battery
 //! throttles to --low-fps or keeps running, per --battery. SIGUSR1 toggles it
 //! at any time. It also pauses while hyprlock is running, and outputs that the
-//! compositor reports as hidden are not drawn. SIGUSR2 skips to the next shader.
+//! compositor reports as hidden are not drawn. It pauses as well while other
+//! programs keep the GPU or its video decoder busy (`gpu.rs`). SIGUSR2 skips to the next shader.
 //! `shades-menu` picks a shader or holds one over a socket (see `control.rs`).
 //!
 //! Surfaces are rendered at the output's logical resolution, or at the render
 //! scale a shader asks for (`directives.rs`), and upscaled by the compositor,
 //! which is plenty for a wallpaper and keeps GPU cost low. Clicks, drags and
 //! gestures reach the shaders through `seat.rs` and `input.rs` (over bare desktop
-//! only: windows keep their input). `shades --bench` times the shaders (`bench.rs`).
+//! only: windows keep their input). After dark the whole screen turns warmer
+//! (`night.rs`). `shades --bench` times the shaders (`bench.rs`).
 
 mod bench;
 mod blackhole;
 mod control;
 mod directives;
 mod gfx;
+mod gpu;
 mod input;
 mod motion;
+mod night;
 mod pacing;
 mod pointer;
 mod power;
@@ -58,6 +62,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 
 use control::{Control, Request};
+use night::Night;
 use gfx::{Gfx, Inputs, View, Window, DEFAULT_PALETTE};
 use input::Input;
 use pacing::Tempo;
@@ -77,6 +82,12 @@ struct Args {
     fade: f64,
     shuffle: bool,
     palette: Option<PathBuf>,
+    /// Percent of the GPU, or of its video decoder, that others may use before
+    /// the wallpaper pauses; 0 for no limit.
+    yield_gpu: f64,
+    yield_video: f64,
+    /// Color temperature after dark in kelvin; 0 leaves the screen alone.
+    night: f64,
     /// `--bench`: time each shader offscreen and exit.
     bench: bool,
     bench_size: (i32, i32),
@@ -94,6 +105,9 @@ const USAGE: &str = "usage: shades (--shader FILE)... | --shader-dir DIR  [optio
       --palette FILE    colors, as written by `theme` (default Gruvbox dark)
   -b, --battery MODE    on battery: pause, throttle or run (default pause)
   -l, --low-fps N       frame rate when throttled on battery (default 20)
+      --yield-gpu PCT   pause while others use this much of the GPU (default 60, 0: never)
+      --yield-video PCT the same for the video decoder (default 12, 0: never)
+      --night KELVIN    warmth of the screen after dark (default 4000, 0: off)
       --bench           time each shader offscreen (GPU ms, % of frame budget) and exit
       --bench-size WxH  bench render size (default 1920x1080)
       --bench-frames N  measured frames per shader (default 300)
@@ -110,6 +124,9 @@ fn parse_args() -> Result<Args> {
         fade: 4.0,
         shuffle: false,
         palette: None,
+        yield_gpu: 60.0,
+        yield_video: 12.0,
+        night: 4000.0,
         bench: false,
         bench_size: (1920, 1080),
         bench_frames: 300,
@@ -137,6 +154,9 @@ fn parse_args() -> Result<Args> {
             "--palette" => a.palette = Some(value()?.into()),
             "-f" | "--fps" => a.fps = number()?,
             "-l" | "--low-fps" => a.low_fps = number()?,
+            "--yield-gpu" => a.yield_gpu = number()?,
+            "--yield-video" => a.yield_video = number()?,
+            "--night" => a.night = number()?,
             "--bench" => a.bench = true,
             "--bench-size" => a.bench_size = bench::parse_size(&value()?).ok_or(format!("bad {flag}"))?,
             "--bench-frames" => a.bench_frames = number()? as usize,
@@ -164,6 +184,12 @@ fn parse_args() -> Result<Args> {
     }
     if [a.fps, a.low_fps].iter().any(|fps| !(0.1..=1000.0).contains(fps)) {
         return Err("frame rates must be between 0.1 and 1000".into());
+    }
+    if [a.yield_gpu, a.yield_video].iter().any(|p| !(0.0..=100.0).contains(p)) {
+        return Err("--yield-gpu and --yield-video must be between 0 and 100".into());
+    }
+    if a.night != 0.0 && !(2000.0..=6500.0).contains(&a.night) {
+        return Err("--night must be 0, or between 2000 and 6500".into());
     }
     if !(a.fade > 0.0 && a.fade.is_finite() && a.cycle >= 0.0) {
         return Err("--fade must be positive and --cycle not negative".into());
@@ -447,6 +473,7 @@ struct App {
     cursor: Cursor,
     /// Last cursor query, and when it was made.
     cursor_asked: Option<(Instant, Option<(f32, f32)>)>,
+    night: Night,
     /// Shader names (file stems), in cycle order.
     names: Vec<String>,
     /// Where a held shader's name is kept across restarts.
@@ -462,6 +489,7 @@ impl App {
 
     fn add_output(&mut self, registry: &WlRegistry, name: u32, version: u32, qh: &QueueHandle<App>) {
         let wl_output: WlOutput = registry.bind(name, version.min(3), qh, name);
+        self.night.add(name, &wl_output, qh);
         let surface = self.compositor.create_surface(qh, ());
         let layer = self.layer_shell.get_layer_surface(
             &surface,
@@ -501,6 +529,7 @@ impl App {
     fn remove_output(&mut self, name: u32) {
         let Some(i) = self.outputs.iter().position(|o| o.name == name) else { return };
         let out = self.outputs.remove(i);
+        self.night.remove(name);
         self.gfx.forget_output(name);
         if let Some(window) = out.window {
             self.gfx.destroy_window(window);
@@ -579,10 +608,12 @@ impl App {
                 self.cycle.hold(held.unwrap_or(!self.cycle.held), t);
                 self.remember_held();
             }
+            Some(Request::Night) => self.night.toggle(),
         }
         let mut reply = format!(
-            "held {}\ncycle {}\ncurrent {}\n",
+            "held {}\nnight {}\ncycle {}\ncurrent {}\n",
             u8::from(self.cycle.held),
+            u8::from(!self.night.off),
             if self.cycle.interval.is_finite() { self.cycle.interval } else { 0.0 },
             self.names[self.cycle.showing(t)],
         );
@@ -801,6 +832,7 @@ fn run(args: &Args) -> Result<()> {
         globals.bind(&qh, 1..=4, ()).map_err(|_| "compositor lacks wlr-layer-shell")?;
     let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
     let seat = Seat::bind(&globals, &qh);
+    let night = Night::bind(&globals, &qh, args.night);
     let seed = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1);
     let mut app = App {
         compositor,
@@ -816,6 +848,7 @@ fn run(args: &Args) -> Result<()> {
         cycle: Cycle::new(names.len(), args.cycle, args.fade, args.shuffle.then_some(seed)),
         cursor: Cursor::open(),
         cursor_asked: None,
+        night,
         names,
         held_file: std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
@@ -843,14 +876,26 @@ fn run(args: &Args) -> Result<()> {
     let mut power = Power::new(args.battery, power::on_ac());
     // Scanning for hyprlock is pointless while paused anyway.
     let animating = |power: &Power| !power.paused() && !power::screen_locked();
-    let mut animate = animating(&power);
+    let mut awake = animating(&power);
     let mut next_check = Instant::now() + RECHECK;
+    // Others' GPU load matters only while the wallpaper would otherwise run.
+    let mut meter = gpu::Meter::open();
+    let mut yielder = gpu::Yield::new(args.yield_gpu, args.yield_video);
+    let mut yielding = false;
+    let mut next_load = Instant::now() + gpu::EVERY;
 
     loop {
         queue.dispatch_pending(&mut app)?;
         if let Some(e) = app.error.take() {
             return Err(e);
         }
+        if awake && yielder.enabled() && Instant::now() >= next_load {
+            let now = Instant::now();
+            next_load = now + gpu::EVERY;
+            yielding = meter.read(now).is_some_and(|load| yielder.update(load));
+        }
+        let animate = awake && !yielding;
+        app.night.step(f64::from(sky::now().sun[1]), Instant::now());
         // A pause takes a moment: frames go on until time has come to rest.
         let drawing = animate || !app.tempo.stopped();
         if drawing {
@@ -863,7 +908,8 @@ fn run(args: &Args) -> Result<()> {
 
         // Wake for the next frame or the next periodic check.
         let next_draw = app.outputs.iter().filter(|o| drawing && o.ready()).map(|o| o.next_draw).min();
-        let wake = next_draw.map_or(next_check, |t| t.min(next_check));
+        let load_due = (awake && yielder.enabled()).then_some(next_load);
+        let wake = [next_draw, load_due, app.night.due()].into_iter().flatten().fold(next_check, Instant::min);
         let ms = wake.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
         let mut fds = vec![
             PollFd::new(guard.connection_fd(), PollFlags::POLLIN),
@@ -890,14 +936,14 @@ fn run(args: &Args) -> Result<()> {
         if recheck {
             next_check = Instant::now() + RECHECK;
             power.set_ac(power::on_ac());
-            animate = animating(&power);
+            awake = animating(&power);
         }
         if signalled {
             while let Some(info) = signals.read_signal()? {
                 match Signal::try_from(info.ssi_signo as i32)? {
                     Signal::SIGUSR1 => {
                         power.toggle();
-                        animate = animating(&power);
+                        awake = animating(&power);
                     }
                     Signal::SIGUSR2 => tolerate(app.skip(animate, &qh), &mut app.gfx)?,
                     _ => return Ok(()),
