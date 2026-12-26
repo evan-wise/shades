@@ -1,4 +1,4 @@
-// @scale 0.5
+// @scale 0.75
 // A Schwarzschild black hole with a thin accretion disk, seen from just above
 // the disk's plane. The light paths are exact (solved in blackhole.rs and read
 // from iGeodesics), so the far side of the disk arches over the shadow, its
@@ -49,7 +49,9 @@ float ringNoise(vec2 p, float period) {
 
 // Clumps carried around by Keplerian shear. Shear winds any pattern up without
 // limit, so two copies take turns: each is renewed while the other shows.
-float turbulence(float r, float azimuth) {
+// `width` is the span of r that one pixel covers: octaves finer than that
+// would only alias, so they fade to their mean.
+float turbulence(float r, float azimuth, float width) {
     const float period = 36.0;
     float omega = 3.3 * sqrt(0.5 / (r * r * r));  // ISCO orbit: about 14 s
     float sum = 0.0;
@@ -58,9 +60,10 @@ float turbulence(float r, float azimuth) {
         float age = fract(clock);
         float a = (azimuth - omega * age * period) / TAU;
         vec2 seed = 17.0 * vec2(mod(floor(clock), 61.0), float(k) + 1.0);
-        float n = 0.55 * ringNoise(vec2(a * 9.0, r * 1.7) + seed, 9.0)
-                + 0.30 * ringNoise(vec2(a * 23.0, r * 4.3) + seed, 23.0)
-                + 0.15 * ringNoise(vec2(a * 61.0, r * 11.0) + seed, 61.0);
+        vec3 keep = clamp(1.5 - 2.0 * width * vec3(1.7, 4.3, 11.0), 0.0, 1.0);
+        float n = 0.55 * mix(0.5, ringNoise(vec2(a * 9.0, r * 1.7) + seed, 9.0), keep.x)
+                + 0.30 * mix(0.5, ringNoise(vec2(a * 23.0, r * 4.3) + seed, 23.0), keep.y)
+                + 0.15 * mix(0.5, ringNoise(vec2(a * 61.0, r * 11.0) + seed, 61.0), keep.z);
         sum += n * (1.0 - abs(2.0 * age - 1.0));
     }
     return sum;
@@ -133,6 +136,7 @@ void mainImage(out vec4 o, in vec2 fc) {
     float b = BH_CAMERA * sinPsi / sqrt(1.0 - 1.0 / BH_CAMERA);
 
     float d = b - BH_B_CRITICAL;
+    float edge = max(fwidth(b), 1e-4);
     float row = (sign(d) * log(1.0 + abs(d) / BH_EPS) - BH_ROW_LO) / (BH_ROW_HI - BH_ROW_LO);
 
     // Where the ray's plane cuts the disk: every half turn from phi0.
@@ -146,14 +150,19 @@ void mainImage(out vec4 o, in vec2 fc) {
         float phi = phi0 + PI * float(k);
         float u = rayU(phi / BH_PHI_MAX, row);
         float r = 1.0 / max(u, 1e-3);
-        float aa = clamp(fwidth(r), 1e-3, 0.6);  // before branching, for the derivative
+        float width = fwidth(r);  // before branching, for the derivative
+        float aa = clamp(width, 1e-3, 0.6);
         float cover = smoothstep(BH_R_IN - aa, BH_R_IN + aa, r)
                     * (1.0 - smoothstep(0.55 * BH_R_OUT, BH_R_OUT, r));
+        // Far-side images squeeze the whole disk into less than a pixel around
+        // the critical ray, where one sample per pixel breaks up into dots.
+        // They give way there to the smooth ring drawn below.
+        if (k > 0) cover *= smoothstep(1.0, 3.0, abs(d) / edge);
         if (phi > BH_PHI_MAX || cover <= 0.0 || through < 0.01) continue;
 
         vec3 p = vec3(0.0, 0.0, cos(phi)) + e2 * sin(phi);
         float azimuth = atan(dot(p, side), dot(p, right)) + yaw;
-        float clumps = turbulence(r, azimuth + kick);
+        float clumps = turbulence(r, azimuth + kick, width);
 
         float flux = auxAt((r - BH_R_IN) / (BH_R_OUT - BH_R_IN), textureSize(iGeodesics, 0).x, 1);
         // Observed over emitted frequency: gravity and the orbit's Doppler shift.
@@ -174,10 +183,13 @@ void mainImage(out vec4 o, in vec2 fc) {
     vec3 world = vec3(dot(away, right), dot(away, normal), dot(away, side));
     world.xz = mat2(cos(yaw), sin(yaw), -sin(yaw), cos(yaw)) * world.xz;
     float spread = length(fwidth(world));
-    float edge = max(fwidth(b), 1e-4);
     float outside = smoothstep(-edge, edge, d);
     vec3 night = vec3(0.012, 0.013, 0.018);
     if (through * outside > 0.005) col += through * outside * (night + sky(world, spread));
+
+    // The photon ring: light that circled the hole, a hairline at the critical ray.
+    float ring = exp(-d * d / (1.5 * edge * edge));
+    col += through * 0.22 * bright * ring * blackbody(T_PEAK * 0.8);
 
     o = vec4(vignette(col, uv), 1.0);
 }
