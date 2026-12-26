@@ -1108,6 +1108,9 @@ mod tests {
             gfx.ensure(idx);
         }
         let name = |i: usize| Path::new(&paths[i]).file_stem().unwrap().to_string_lossy().into_owned();
+        // SHADES_RENDER_SECONDS runs each one that long first, at 60 fps, so
+        // that simulations have something to show.
+        let seconds: f32 = std::env::var("SHADES_RENDER_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
         // Each shader alone, at its own scale, then a crossfade into the next one.
         for idx in 0..paths.len() {
             let next = (idx + 1) % paths.len();
@@ -1118,6 +1121,14 @@ mod tests {
                 let view = View { key: 0, logical, scaling: true };
                 let size = gfx.render_size(idx, view);
                 let dest = unsafe { target(&gfx.gl, logical, glow::RGBA8, glow::UNSIGNED_BYTE, glow::LINEAR, glow::CLAMP_TO_EDGE).unwrap() };
+                let mut scene = scene;
+                for frame in 0..(seconds * 60.0) as u32 {
+                    scene.current.1 = frame as f32 / 60.0;
+                    if let Some(next) = &mut scene.incoming {
+                        next.1 = frame as f32 / 60.0;
+                    }
+                    gfx.compose(view, (Some(dest.fbo), logical), &scene, &inputs).unwrap();
+                }
                 gfx.compose(view, (Some(dest.fbo), logical), &scene, &inputs).unwrap();
                 let mut px = vec![0u8; (logical.0 * logical.1 * 4) as usize];
                 unsafe {
