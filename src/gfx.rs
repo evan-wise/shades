@@ -219,7 +219,7 @@ struct Sim {
 }
 
 /// Most ticks made up in one frame; a longer gap is skipped, not replayed.
-const MAX_TICKS: u32 = 4;
+pub const MAX_TICKS: u32 = 4;
 
 /// Turns frame times into simulation ticks at a fixed rate. It rounds to the
 /// nearest tick, so that the jitter of frame times does not make a simulation

@@ -19,7 +19,9 @@ const float GS2 = 40.0 * 40.0;     // density kernel sigma^2
 vec4 pfetch(int i, int r) { return texelFetch(iState, ivec2(i, r), 0); }
 // shortest offset from a to b on the torus
 vec2 wd(vec2 a, vec2 b) { vec2 L = iOutRes.xy; vec2 d = b - a; return d - L * floor(d / L + 0.5); }
-float depth(int i) { return mix(0.35, 1.0, hash21(vec2(float(i), 2.3))); }
+// Bird i is in layer i % 3, so that a bird finds its flockmates by stepping
+// through the state in threes and never reads the other two layers.
+float depth(int i) { return mix(0.35, 1.0, (float(i % 3) + hash21(vec2(float(i), 2.3))) / 3.0); }
 // Large, slowly drifting swirls: the curl of a smooth noise field.
 vec2 turbulence(vec2 p, float t) {
     vec2 q = p / 260.0 + vec2(t * 0.04, -t * 0.03);
@@ -49,12 +51,14 @@ vec3 hawk(float t) {
 void mainState(out vec4 s, in vec2 fc) {
     ivec2 q = ivec2(floor(fc));
     int i = q.x, r = q.y;
-    if (r >= RP) {   // density grid: birds summed with a gaussian kernel
+    // The backdrop's glow is broad and faint, so every fourth one of the birds
+    // stands for its neighbors.
+    if (r >= RP) {   // density grid: summed with a gaussian kernel
         if (i >= GW || r - RP >= GH) { s = vec4(0.0); return; }
         vec2 p = (vec2(i, r - RP) + 0.5) / vec2(GW, GH) * iOutRes.xy;
         float w = 0.0;
         vec2 vel = vec2(0.0);
-        for (int j = 0; j < NP; j++) {
+        for (int j = 0; j < NP; j += 4) {
             vec4 o = pfetch(j, 0);
             vec2 d = wd(p, o.xy);
             float d2 = dot(d, d);
@@ -63,7 +67,7 @@ void mainState(out vec4 s, in vec2 fc) {
             w += k;
             vel += k * o.zw;
         }
-        s = vec4(w / 10.0, vel / max(w, 1e-3), 0.0);
+        s = vec4(w * 0.4, vel / max(w, 1e-3), 0.0);
         return;
     }
     if (i >= NP) { s = vec4(0.0); return; }
@@ -81,16 +85,16 @@ void mainState(out vec4 s, in vec2 fc) {
     float z = depth(i);
     vec2 sep = vec2(0.0), ali = vec2(0.0), coh = vec2(0.0);
     float n = 0.0;
-    for (int j = 0; j < NP; j++) {
+    for (int j = i % 3; j < NP; j += 3) {
         if (j == i) continue;
         vec4 o = pfetch(j, 0);
         vec2 dj = wd(x, o.xy);
         float d2 = dot(dj, dj);
-        if (d2 >= RA2 || abs(depth(j) - z) > 0.3) continue;
+        if (d2 >= RA2) continue;
         if (d2 < RS2) sep -= dj / (d2 + 4.0);
         ali += o.zw; coh += dj; n += 1.0;
     }
-    vec2 acc = 2400.0 * sep;
+    vec2 acc = 5000.0 * sep;
     if (n > 0.0) acc += 1.0 * (ali / n - v) + 1.4 * (coh / n);
     acc += 40.0 * turbulence(x, iTime);
 
@@ -145,7 +149,6 @@ void mainPoint(in int i, in int r, out vec2 p, out vec4 col, out float sz) {
         return;
     }
     vec4 h = pfetch(i, 0);
-    vec2 here = past(i, 0);
     float z = depth(i);
     float ang = atan(h.w, h.z);
     // Colour follows heading through the accents; each bird is a little off.
@@ -153,13 +156,17 @@ void mainPoint(in int i, in int r, out vec2 p, out vec4 col, out float sz) {
     if (LIGHT) c = mix(c, FG, 0.3);         // light themes need ink
     float bright = mix(0.45, 1.0, z);
     if (r == KH) {   // halo: soft additive-looking glow around the bird
-        p = here;
+        p = past(i, 0);
         col = vec4(c, 0.12 * bright);
         sz = 13.0 * mix(0.6, 1.0, z);
         return;
     }
+    // past() of this row and the one before it in time, reading the texel
+    // they share once.
     int row = r / 2;
-    vec2 a = past(i, row), b = past(i, row + 1);
+    vec2 x0 = row == 0 ? h.xy : pfetch(i, row).xy;
+    vec2 x1 = pfetch(i, min(row + 1, RP - 1)).xy, x2 = pfetch(i, min(row + 2, RP - 1)).xy;
+    vec2 a = x1 + wd(x1, x0) * iBlend, b = x2 + wd(x2, x1) * iBlend;
     // A step across the screen edge is a wrap, not flight: don't draw through it.
     float hide = step(0.5, abs(a.x - b.x) / iOutRes.x + abs(a.y - b.y) / iOutRes.y);
     p = mix(a, b, 0.5 * float(r & 1) * (1.0 - hide));

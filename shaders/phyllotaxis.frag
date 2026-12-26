@@ -52,6 +52,7 @@ void mainImage(out vec4 o, in vec2 fc) {
         float wave = 0.5 + 0.5 * sin(r * 11.0 - iTime * 0.25 - 1.5 * v);
         float size = spacing * mix(0.28, 0.72, wave) * (1.0 + 1.2 * pulse);
         float d = length(uv - center);
+        if (d - size >= aa) continue;  // not on this dot
         vec3 c = accent(r * 4.0 - iTime * 0.03 + 3.5 + 2.0 * pulse) * mix(0.35, 0.85, wave);
         col = mix(col, c, smoothstep(aa, -aa, d - size));
     }

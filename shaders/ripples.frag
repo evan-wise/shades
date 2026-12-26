@@ -12,6 +12,11 @@ vec2 drops(vec2 p, float seed) {
             // Every cell gets a new drop, in a new place, each time its clock wraps.
             float clock = iTime * 0.16 + hash21(cell + seed);
             float age = fract(clock);
+            // Skip a cell whose ring cannot reach here wherever its drop fell.
+            vec2 q = p - cell;
+            vec2 nearest = max(max(-q, q - 1.0), 0.0), farthest = max(abs(q), abs(q - 1.0));
+            float outer = age + 0.184, inner = max(age - 0.184, 0.0);
+            if (dot(nearest, nearest) > outer * outer || dot(farthest, farthest) < inner * inner) continue;
             vec2 v = p - cell - hash22(cell + seed + 7.0 * mod(floor(clock), 100.0));
             float d = length(v) + 1e-4;
             float x = d - age;  // the front travels one cell per period, so it never leaves 3x3

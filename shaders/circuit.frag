@@ -9,7 +9,7 @@
 // press rips up a patch, which routes itself afresh. The cursor lights the
 // copper under it.
 //
-// A cell is vec4(kind + 8 * net, parent + 16 * heading + 128 * tries + 1024 *
+// A cell is vec4(kind + 8 * net + 64 * (a chip is in reach), parent + 16 * heading + 128 * tries + 1024 *
 // board, age in ticks, signal). parent is the direction of the cell that this
 // one grew from (8: none). signal is 1 on the tick a cell fires, then decays.
 
@@ -29,11 +29,14 @@ struct Cell {
 
 ivec2 gridSize() { return textureSize(iState, 0); }
 
+Cell unpack(vec4 t) {
+    int r = int(t.r), g = int(t.g);
+    return Cell(r % 8, (r / 8) % 8, g % 16, (g / 16) % 8, (g / 128) % 8, g / 1024, t.b, t.a);
+}
+
 Cell cellAt(ivec2 p) {
     ivec2 n = gridSize();
-    vec4 t = texelFetch(iState, (p + n) % n, 0);
-    int r = int(t.r), g = int(t.g);
-    return Cell(r % 8, r / 8, g % 16, (g / 16) % 8, (g / 128) % 8, g / 1024, t.b, t.a);
+    return unpack(texelFetch(iState, (p + n) % n, 0));
 }
 
 vec4 pack(Cell c) {
@@ -147,7 +150,8 @@ Cell grown(ivec2 q, Cell c) {
     return c;
 }
 
-void mainState(out vec4 s, in vec2 fc) {
+// The cell's next value, without the flag.
+void stepCell(out vec4 s, in vec2 fc) {
     ivec2 p = ivec2(fc);
     ivec2 n = gridSize();
     // Which layout this cell should be showing: the sweep brings it in.
@@ -222,6 +226,16 @@ void mainState(out vec4 s, in vec2 fc) {
     s = pack(c);
 }
 
+void mainState(out vec4 s, in vec2 fc) {
+    stepCell(s, fc);
+    // Tell the image pass which pixels have a chip to draw on or near them, so
+    // that the rest need not work out where their block's chip is.
+    ivec2 p = ivec2(fc);
+    ivec4 chip = chipOf(p / BLOCK, int(s.g) / 1024);
+    ivec2 q = p - chip.xy;
+    if (chip.z > 0 && all(greaterThanEqual(q, ivec2(-5))) && all(lessThan(q, chip.zw + 5))) s.r += 64.0;
+}
+
 float segment(vec2 p, vec2 a, vec2 b) {
     vec2 ba = b - a;
     float h = clamp(dot(p - a, ba) / max(dot(ba, ba), 1e-4), 0.0, 1.0);
@@ -261,13 +275,14 @@ void mainImage(out vec4 o, in vec2 fc) {
     for (int j = 0; j <= 1; j++) {
         for (int i = 0; i <= 1; i++) {
             ivec2 p = low + ivec2(i, j);
-            Cell c = cellAt(p);
-            if (!copper(c.kind)) continue;
+            vec4 texel = texelFetch(iState, (p + n) % n, 0);
+            if (!copper(int(texel.r) % 8)) continue;
+            Cell c = unpack(texel);
             vec2 at = vec2(p) + 0.5;
             // The signal as it stands between this tick and the next.
             float glow = c.signal * mix(1.0, FADE, iBlend);
             if (c.parent < 8) {
-                Cell from = cellAt(p + DIR[c.parent]);
+                float from = texelFetch(iState, (p + DIR[c.parent] + n) % n, 0).a;
                 vec2 back = vec2(DIR[c.parent]);
                 // The newest length is still being drawn out from its parent.
                 float drawn = (c.kind == TIP || c.kind == TRACE) ? clamp((c.age + iBlend) / 2.0, 0.0, 1.0) : 1.0;
@@ -276,7 +291,7 @@ void mainImage(out vec4 o, in vec2 fc) {
                 if (d < best) {
                     best = d;
                     net = c.net;
-                    lit = wave(c.signal, from.signal, clamp(dot(grid - at, back) / dot(back, back), 0.0, 1.0));
+                    lit = wave(c.signal, from, clamp(dot(grid - at, back) / dot(back, back), 0.0, 1.0));
                 }
                 if (drawn < 1.0) hole = min(hole, length(grid - end));
             }
@@ -292,27 +307,31 @@ void mainImage(out vec4 o, in vec2 fc) {
         }
     }
 
-    vec3 tint = accent(float(net) + 0.5);
-    vec3 trace = mix(BG2, tint, 0.65);
-    vec3 spark = mix(tint, FG, LIGHT ? 0.0 : 0.45);
-    vec2 away = (fc - iMouse) / iResolution.y;
-    trace = mix(trace, tint, 0.6 * iHover * exp(-dot(away, away) * 60.0));
-    // A soft halo about a signal, then the copper itself.
-    // It ends within half a cell, as far as the cells read can be relied on.
-    col += spark * lit * lit * 0.22 * (1.0 - smoothstep(0.12, 0.5, best)) * (LIGHT ? -0.4 : 1.0);
-    vec3 wire = mix(trace, spark, smoothstep(0.0, 0.8, lit));
-    col = mix(col, wire, 1.0 - smoothstep(0.17 - aa, 0.17 + aa, best));
-    col = mix(col, wire, 1.0 - smoothstep(-aa, aa, pad));
-    col = mix(col, board * 0.7, 1.0 - smoothstep(0.16 - aa, 0.16 + aa, pad + 0.42));
-    col = mix(col, spark, 0.8 * (1.0 - smoothstep(0.2, 0.2 + 2.0 * aa, hole)));
+    // Most of the board is bare: color nothing where no copper reaches.
+    if (min(min(best, pad + 0.2), hole) < 0.5 + aa) {
+        vec3 tint = accent(float(net) + 0.5);
+        vec3 trace = mix(BG2, tint, 0.65);
+        vec3 spark = mix(tint, FG, LIGHT ? 0.0 : 0.45);
+        vec2 away = (fc - iMouse) / iResolution.y;
+        trace = mix(trace, tint, 0.6 * iHover * exp(-dot(away, away) * 60.0));
+        // A soft halo about a signal, then the copper itself.
+        // It ends within half a cell, as far as the cells read can be relied on.
+        col += spark * lit * lit * 0.22 * (1.0 - smoothstep(0.12, 0.5, best)) * (LIGHT ? -0.4 : 1.0);
+        vec3 wire = mix(trace, spark, smoothstep(0.0, 0.8, lit));
+        col = mix(col, wire, 1.0 - smoothstep(0.17 - aa, 0.17 + aa, best));
+        col = mix(col, wire, 1.0 - smoothstep(-aa, aa, pad));
+        col = mix(col, board * 0.7, 1.0 - smoothstep(0.16 - aa, 0.16 + aa, pad + 0.42));
+        col = mix(col, spark, 0.8 * (1.0 - smoothstep(0.2, 0.2 + 2.0 * aa, hole)));
+    }
 
     // Chips: package, pins' notch and a mark, drawn from the same numbers the
     // board was laid with.
-    Cell mine = cellAt(here);
+    vec4 mine = texelFetch(iState, here % n, 0);
     ivec2 block = here / BLOCK;
-    ivec4 chip = chipOf(block, mine.board);
-    if (chip.z > 0) {
-        vec2 mid = vec2(chip.xy) + vec2(chip.zw) * 0.5;
+    ivec4 chip = int(mine.r) >= 64 ? chipOf(block, int(mine.g) / 1024) : ivec4(0);
+    vec2 mid = vec2(chip.xy) + vec2(chip.zw) * 0.5;
+    // Past 3.5 cells a chip's shadow is under half a step of color.
+    if (chip.z > 0 && all(lessThan(abs(grid - mid), vec2(chip.zw) * 0.5 + 3.5))) {
         float d = box(grid - mid, vec2(chip.zw) * 0.5 - 0.12, 0.5);
         col *= 1.0 - 0.3 * exp(-max(d, 0.0) * 1.6) * step(0.0, d);
         vec3 package_ = mix(BG0H, BG1, 0.55 + 0.45 * (grid.y - mid.y) / float(chip.w));

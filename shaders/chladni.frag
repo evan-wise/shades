@@ -76,11 +76,12 @@ void mainImage(out vec4 o, in vec2 fc) {
         vec2 cell = floor(at);
         float lot = hash21(cell + 31.0 * float(layer));
         float loose = step(lot, 0.06) * (1.0 - bed);
+        // Each grain comes and goes smoothly as the figure moves under it.
+        float there = max(smoothstep(lot, lot + 0.14, bed * 1.14), loose * 0.55);
+        if (there <= 0.0) continue;  // most squares are bare
         vec2 seat = 0.3 + 0.4 * hash22(cell);
         seat += 0.22 * loose * vec2(sin(ring * 23.0 + lot * 900.0), cos(ring * 17.0 + lot * 700.0));
         float size = 0.24 + 0.2 * hash21(cell + 5.0);
-        // Each grain comes and goes smoothly as the figure moves under it.
-        float there = max(smoothstep(lot, lot + 0.14, bed * 1.14), loose * 0.55);
         float grain = 1.0 - smoothstep(size - 0.12, size + 0.12, length(fract(at) - seat));
         col = mix(col, sand * (0.75 + 0.35 * hash21(cell + 2.0)), grain * there * 0.8);
     }

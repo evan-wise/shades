@@ -128,9 +128,11 @@ void mainImage(out vec4 o, in vec2 fc) {
     vec2 pan = iPan / iOutRes.y;
     float rustle = rustleAt(uv);
 
-    vec3 col = backdrop(uv, light, t);
+    // Near to far, so that nothing hidden behind opaque leaves is drawn. gap is
+    // how much of what is farther still shows.
+    vec3 col = vec3(0.0);
     float gap = 1.0;
-    for (int k = 0; k < LAYERS; k++) {
+    for (int k = LAYERS - 1; k >= 0 && gap > 0.003; k--) {
         float s = DENSITY[k] / zoom;
         vec2 shift = PARALLAX[k] * (wind + 0.6 * pan);
         float lean = shift.x / PARALLAX[k];  // swipes lean the leaves
@@ -138,13 +140,14 @@ void mainImage(out vec4 o, in vec2 fc) {
         // The leaves of the cell and its three nearest neighbours.
         vec2 id0 = floor(w);
         vec2 near = sign(fract(w) - 0.5);
-        for (int n = 0; n < 4; n++) {
+        for (int n = 3; n >= 0 && gap > 0.003; n--) {
             vec2 off = vec2(float(n & 1), float(n >> 1)) * near;
             vec4 leaf = leafCell(w, id0 + off, k, s, light, lean, rustle, t);
-            col = mix(col, leaf.rgb, leaf.a);
+            col += gap * leaf.a * leaf.rgb;
             gap *= 1.0 - leaf.a;
         }
     }
+    col += gap * backdrop(uv, light, t);
 
     // God rays: angular noise around the sun, seen as haze, thin where the canopy is dense.
     vec2 d = uv - light;

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use glow::HasContext;
 use khronos_egl as egl;
 
-use crate::gfx::{Gfx, Inputs, Part, View, DEFAULT_PALETTE};
+use crate::gfx::{Gfx, Inputs, Part, View, DEFAULT_PALETTE, MAX_TICKS};
 use crate::{Args, Result};
 
 const TIME_ELAPSED_EXT: u32 = 0x88BF;
@@ -35,6 +35,9 @@ const QUERY_RESULT: u32 = 0x8866;
 const GPU_DISJOINT_EXT: u32 = 0x8FBB;
 const SAMPLE_EVERY: Duration = Duration::from_millis(200);
 const IDLE_FOR: Duration = Duration::from_secs(2);
+/// Ticks a simulation is run for before anything is timed, so that what is
+/// drawn and stepped is a grown state and not the seeds.
+const SETTLE_TICKS: u32 = 600;
 /// The output key the bench's simulations are kept under.
 const BENCH_KEY: u32 = u32::MAX;
 
@@ -337,6 +340,14 @@ pub fn run(args: &Args) -> Result<()> {
         let mut parts: Vec<(Option<Stats>, bool)> = Vec::new();
         let from = Instant::now();
 
+        if p.dir.state.is_some() {
+            let inputs = Inputs::rest(logical);
+            let spec = p.dir.state.expect("checked");
+            for tick in 0..SETTLE_TICKS {
+                gfx.step_sim((BENCH_KEY, i), logical, tick as f32 / spec.rate as f32, &inputs, spec.steps)?;
+            }
+        }
+
         // The image, at its render size.
         let inputs = Inputs::rest(logical);
         let image = measure(&mut gfx, timer, args, |gfx, f| unsafe {
@@ -371,7 +382,11 @@ pub fn run(args: &Args) -> Result<()> {
             ""
         };
         let Some(image_stats) = &parts[0].0 else { continue };
-        let total = image_stats.median + state.0.as_ref().map_or(0.0, |s| s.median) + points.0.as_ref().map_or(0.0, |s| s.median);
+        // A simulation ticks at its own rate, not on every frame.
+        let ticks = p.dir.state.map_or(0.0, |s| (f64::from(s.rate) / args.fps).min(f64::from(MAX_TICKS)));
+        let total = image_stats.median
+            + state.0.as_ref().map_or(0.0, |s| s.median * ticks)
+            + points.0.as_ref().map_or(0.0, |s| s.median);
         // A run shorter than the sample interval gets one direct reading.
         let mut window = sampler.window(from, to);
         if let (Some(s), None, None) = (&sensors, window.watts, window.busy) {

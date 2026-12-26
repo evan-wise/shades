@@ -19,8 +19,10 @@ void mainImage(out vec4 o, in vec2 fc) {
     bool ripple = false;  // any tap still spreading; a long press is not one
     for (int k = 0; k < 8; k++) ripple = ripple || (iClick[k].w < 0.5 && iClick[k].z < 6.0);
 
-    vec3 col = mix(BG0, BG0H, uv.y);
-    for (int i = 0; i < 6; i++) {
+    // Front to back, stopping once nothing farther could show.
+    vec3 col = vec3(0.0);
+    float open_ = 1.0;  // how much of what is farther still shows
+    for (int i = 5; i >= 0 && open_ > 0.002; i--) {
         float fi = float(i);
         float rest = 0.82 - fi * 0.13;
         vec2 p = vec2(x, rest);
@@ -44,9 +46,11 @@ void mainImage(out vec4 o, in vec2 fc) {
         float depth = y - uv.y;
         float crest = 0.16 * exp(-max(depth, 0.0) * 90.0) + 0.20 * exp(-max(depth, 0.0) * 9.0);
         vec3 c = mix(BG0H, accent(fi), 0.24 + 0.03 * fi + crest);
-        // Shadow cast on the ridge behind, then the ridge itself.
-        col *= 1.0 - 0.25 * exp(-max(-depth, 0.0) * 40.0);
-        col = mix(col, c, smoothstep(-aa, aa, depth));
+        // The ridge itself, then the shadow it casts on what is behind.
+        float cover = smoothstep(-aa, aa, depth);
+        col += open_ * cover * c;
+        open_ *= (1.0 - cover) * (1.0 - 0.25 * exp(-max(-depth, 0.0) * 40.0));
     }
+    col += open_ * mix(BG0, BG0H, uv.y);
     o = vec4(vignette(col, centered(fc)), 1.0);
 }

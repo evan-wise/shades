@@ -21,7 +21,7 @@ const float GS2 = 40.0 * 40.0;
 vec4 pfetch(int i, int r) { return texelFetch(iState, ivec2(i, r), 0); }
 vec2 wd(vec2 a, vec2 b) { vec2 L = iOutRes.xy; vec2 d = b - a; return d - L * floor(d / L + 0.5); }
 float depth(int i) { return mix(0.35, 1.0, hash21(vec2(float(i), 2.3))); }
-int kind(int i) { return int(hash21(vec2(float(i), 9.1)) * float(SPECIES)) % SPECIES; }
+int kind(int i) { return i % SPECIES; }
 
 // Bird or particle i as it was `row` ticks ago, carried on toward the tick after
 // by the part of a tick this frame is past it, so that it moves at any frame rate.
@@ -43,12 +43,14 @@ vec2 stone(float t) {
 void mainState(out vec4 s, in vec2 fc) {
     ivec2 q = ivec2(floor(fc));
     int i = q.x, r = q.y;
-    if (r >= RP) {   // density grid: particles summed with a gaussian kernel
+    // The backdrop's glow is broad and faint, so every fourth one of the particles
+    // stands for its neighbors.
+    if (r >= RP) {   // density grid: summed with a gaussian kernel
         if (i >= GW || r - RP >= GH) { s = vec4(0.0); return; }
         vec2 p = (vec2(i, r - RP) + 0.5) / vec2(GW, GH) * iOutRes.xy;
         float w = 0.0;
         vec2 vel = vec2(0.0);
-        for (int j = 0; j < NP; j++) {
+        for (int j = 0; j < NP; j += 4) {
             vec4 o = pfetch(j, 0);
             vec2 d = wd(p, o.xy);
             float d2 = dot(d, d);
@@ -57,7 +59,7 @@ void mainState(out vec4 s, in vec2 fc) {
             w += k;
             vel += k * o.zw;
         }
-        s = vec4(w / 10.0, vel / max(w, 1e-3), 0.0);
+        s = vec4(w * 0.4, vel / max(w, 1e-3), 0.0);
         return;
     }
     if (i >= NP) { s = vec4(0.0); return; }
@@ -72,14 +74,16 @@ void mainState(out vec4 s, in vec2 fc) {
     float epoch = floor(iTime / 120.0);
     int sa = kind(i);
     vec2 acc = vec2(0.0);
+    float likes[SPECIES];  // this particle's row of the rule table
+    for (int k = 0; k < SPECIES; k++) likes[k] = rule(sa, k, epoch);
     for (int j = 0; j < NP; j++) {
-        if (j == i) continue;
         vec2 dj = wd(x, pfetch(j, 0).xy);
-        float d = length(dj);
-        if (d >= RMAX || d < 1e-3) continue;
+        float d2 = dot(dj, dj);
+        if (d2 >= RMAX * RMAX || d2 < 1e-6) continue;  // itself, too
+        float d = sqrt(d2);
         float rn = d / RMAX;
         float f = rn < BETA ? rn / BETA - 1.0
-                            : rule(sa, kind(j), epoch) * (1.0 - abs(2.0 * rn - 1.0 - BETA) / (1.0 - BETA));
+                            : likes[kind(j)] * (1.0 - abs(2.0 * rn - 1.0 - BETA) / (1.0 - BETA));
         acc += dj / d * f;
     }
     acc *= 55.0;
@@ -115,7 +119,6 @@ void mainState(out vec4 s, in vec2 fc) {
 
 void mainPoint(in int i, in int r, out vec2 p, out vec4 col, out float sz) {
     vec4 h = pfetch(i, 0);
-    vec2 here = past(i, 0);
     float z = depth(i);
     int sp = kind(i);
     vec3 c = sp == 0 ? BLUE : sp == 1 ? AQUA : sp == 2 ? YELLOW : sp == 3 ? ORANGE : PURPLE;
@@ -124,19 +127,22 @@ void mainPoint(in int i, in int r, out vec2 p, out vec4 col, out float sz) {
     // Light themes need ink: the colours are pulled toward the foreground.
     if (LIGHT) c = mix(c, FG, 0.3);
     if (r == KH) {   // halo
-        p = here;
+        p = past(i, 0);
         col = vec4(c, 0.2 * bright);
         sz = 16.0 * mix(0.6, 1.0, z);
         return;
     }
-    p = past(i, r);
     if (r == 0) {
+        p = past(i, 0);
         col = vec4(mix(c, FG, 0.35), bright);
         sz = 5.0 * mix(0.6, 1.0, z);
         return;
     }
     float t = float(r) / float(KH);
-    vec2 ahead = past(i, r - 1);
+    // past(i, r) and past(i, r - 1), reading the texel they share once.
+    vec2 x0 = pfetch(i, r - 1).xy, x1 = pfetch(i, r).xy, x2 = pfetch(i, min(r + 1, RP - 1)).xy;
+    vec2 ahead = x1 + wd(x1, x0) * iBlend;
+    p = x2 + wd(x2, x1) * iBlend;
     float hide = step(0.5, abs(p.x - ahead.x) / iOutRes.x + abs(p.y - ahead.y) / iOutRes.y);
     col = vec4(c, 0.5 * bright * (1.0 - t) * (1.0 - t) * (1.0 - hide));
     sz = mix(3.4, 1.4, t) * mix(0.6, 1.0, z);
