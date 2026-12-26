@@ -71,6 +71,7 @@ void mainImage(out vec4 o, in vec2 fc) {
     vec2 px = fc * iOutRes.y / iResolution.y;
     float bed = exp(-away * away / 120.0);
     for (int layer = 0; layer < 2; layer++) {
+        if (bed < 0.01 && layer == 1) break;  // bare plate: one layer of strays will do
         vec2 at = px / (3.6 + float(layer) * 1.3) + float(layer) * 17.3;
         vec2 cell = floor(at);
         float lot = hash21(cell + 31.0 * float(layer));

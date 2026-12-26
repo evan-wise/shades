@@ -253,12 +253,14 @@ void mainImage(out vec4 o, in vec2 fc) {
     float dots = length(fract(grid / 2.0) - 0.25) * 2.0;
     vec3 col = mix(board, BG2, 0.22 * (1.0 - smoothstep(0.1, 0.1 + aa * 1.5, dots)));
 
-    // Copper: the nearest run of it among the cells around, and its signal.
+    // Copper: the nearest run of it, and its signal. Only the four cells whose
+    // centers surround the pixel can draw on it, so only they are read.
     float best = 9.0, lit = 0.0, pad = 9.0, hole = 9.0;
     int net = 0;
-    for (int j = -1; j <= 1; j++) {
-        for (int i = -1; i <= 1; i++) {
-            ivec2 p = here + ivec2(i, j);
+    ivec2 low = ivec2(floor(grid - 0.5));
+    for (int j = 0; j <= 1; j++) {
+        for (int i = 0; i <= 1; i++) {
+            ivec2 p = low + ivec2(i, j);
             Cell c = cellAt(p);
             if (!copper(c.kind)) continue;
             vec2 at = vec2(p) + 0.5;
@@ -296,7 +298,8 @@ void mainImage(out vec4 o, in vec2 fc) {
     vec2 away = (fc - iMouse) / iResolution.y;
     trace = mix(trace, tint, 0.6 * iHover * exp(-dot(away, away) * 60.0));
     // A soft halo about a signal, then the copper itself.
-    col += spark * lit * lit * 0.22 * exp(-max(best - 0.16, 0.0) * 3.5) * (LIGHT ? -0.4 : 1.0);
+    // It ends within half a cell, as far as the cells read can be relied on.
+    col += spark * lit * lit * 0.22 * (1.0 - smoothstep(0.12, 0.5, best)) * (LIGHT ? -0.4 : 1.0);
     vec3 wire = mix(trace, spark, smoothstep(0.0, 0.8, lit));
     col = mix(col, wire, 1.0 - smoothstep(0.17 - aa, 0.17 + aa, best));
     col = mix(col, wire, 1.0 - smoothstep(-aa, aa, pad));

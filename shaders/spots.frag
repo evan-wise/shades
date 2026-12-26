@@ -48,7 +48,8 @@ void mainState(out vec4 s, in vec2 fc) {
     vec2 c = chem(fc);
     float u = c.r, v = c.g;
 
-    vec2 rates = habit(regime(fc));
+    float habit_ = regime(fc);
+    vec2 rates = habit(habit_);
 
     vec2 lap = laplacian(fc, c);
     float uvv = u * v * v;
@@ -77,7 +78,7 @@ void mainState(out vec4 s, in vec2 fc) {
     float dp = segment(fc, iDrag.xy - iDrag.zw, iDrag.xy);
     d.y += 0.10 * iPress * exp(-dp * dp / (2.0 * brush * brush));
 
-    s = vec4(clamp(u + d.x, 0.0, 1.0), clamp(v + d.y, 0.0, 1.0), 0.0, 1.0);
+    s = vec4(clamp(u + d.x, 0.0, 1.0), clamp(v + d.y, 0.0, 1.0), habit_, 1.0);
 }
 
 void mainImage(out vec4 o, in vec2 fc) {
@@ -90,7 +91,7 @@ void mainImage(out vec4 o, in vec2 fc) {
     float light = 0.6 + 0.4 * dot(n, normalize(vec3(-0.4, 0.6, 0.7)));
 
     float body = smoothstep(0.02, 0.3, v);
-    float r = regime(fc / SCALE);
+    float r = texture(iState, uv).b;  // the pass above has worked it out
     vec3 skin = r < 0.5 ? mix(PURPLE, BLUE, smoothstep(0.1, 0.4, r)) : mix(BLUE, AQUA, smoothstep(0.6, 0.9, r));
     vec3 col = mix(BG0H, skin * (0.75 + 0.35 * light), body);
     col = mix(col, FG, 0.12 * smoothstep(0.35, 0.7, v) * light);
