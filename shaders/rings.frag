@@ -17,7 +17,7 @@ float ringRate(float r) { return 0.11 * pow(0.2 / r, 1.5); }
 
 // Screen pixels -> ring-system coordinates: the pan follows the drag and the pinch zooms about the planet.
 vec2 view(vec2 p) {
-    return centered(p - iPan) * exp(-clamp(iGesture.z, -0.6, 0.6));
+    return centered(p - iPan) * 0.72 * exp(-clamp(iGesture.z, -0.6, 0.6));
 }
 
 // Density in [0,1] of the ring material at radius r and particle angle at c = (cos psi, sin psi).
@@ -63,14 +63,29 @@ void mainImage(out vec4 o, in vec2 fc) {
     float planetR = 0.14;
     bool onPlanet = length(uv) < planetR;
 
-    // Planet: soft-shaded sphere with faint banding.
-    vec3 planet = mix(BG1, ORANGE, 0.45);
-    float lit = clamp(0.5 + 0.5 * (uv.x * 0.7 + uv.y * 0.7) / planetR, 0.0, 1.0);
-    planet = mix(BG2, planet, 0.6 + 0.4 * lit) * (0.85 + 0.15 * sin(uv.y * 160.0));
-    // Limb darkening: the edge of the sphere falls off.
-    float limb = sqrt(max(1.0 - pow(length(uv) / planetR, 2.0), 0.0));
-    planet *= 0.55 + 0.45 * limb;
-    if (onPlanet) col = planet;
+    // One sun for the planet and both shadows. The ring plane's normal, with z
+    // toward the viewer.
+    vec3 sun = normalize(vec3(0.72, 0.5, 0.42));
+    float lean = sqrt(max(1.0 - tilt * tilt, 0.0));
+    vec3 up = vec3(0.0, lean, tilt);
+
+    // Planet: a banded sphere with a day side, and the shadow of the rings on it.
+    vec3 planet = mix(BG1, ORANGE, 0.55);
+    vec3 n = vec3(uv, sqrt(max(planetR * planetR - dot(uv, uv), 0.0))) / planetR;
+    float day = smoothstep(-0.25, 0.9, dot(n, sun));
+    float lat = dot(n, up);
+    planet *= 0.86 + 0.14 * sin(lat * 23.0 + 2.5 * noise(vec2(lat * 7.0, n.x * 2.0 + iTime * 0.02)));
+    // Follow the light from the surface to the ring plane.
+    float reach = -dot(n * planetR, up) / dot(sun, up);
+    float shade = 0.0;
+    if (reach > 0.0) {
+        float at = length(n * planetR + sun * reach);
+        shade = smoothstep(0.16, 0.2, at) * (1.0 - smoothstep(0.42, 0.47, at))
+              * (1.0 - 0.8 * exp(-pow((at - 0.395) / 0.01, 2.0)));
+    }
+    planet = mix(BG0H, planet, (0.12 + 0.88 * day) * (1.0 - 0.6 * shade));
+    float edge = fwidth(uv.y);
+    col = mix(col, planet, smoothstep(edge, -edge, length(uv) - planetR));
 
     // Ring material (drawn on the front half, or anywhere outside the planet).
     float ringAlpha = 0.0;
@@ -91,6 +106,11 @@ void mainImage(out vec4 o, in vec2 fc) {
         ringCol = mix(BG2, mix(FG, AQUA, 0.25), d) * (0.45 + 0.4 * d);
         ringCol += FG * 0.5 * max(wave, 0.0);
         ringCol = mix(ringCol, accent(rr * 4.0 + 0.3 * iTime * 0.02 + 2.0), 0.05);
+        // The planet's shadow: what the light passes through the sphere to reach.
+        vec3 at = vec3(q.x, q.y, -q.y / tilt * lean);
+        float toward = dot(at, sun);
+        float miss = sqrt(max(dot(at, at) - toward * toward, 0.0));
+        if (toward < 0.0) ringCol = mix(ringCol, BG0H, 0.8 * (1.0 - smoothstep(planetR - 0.006, planetR + 0.006, miss)));
     }
     col = mix(col, ringCol, ringAlpha * 0.8);
 

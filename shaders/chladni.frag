@@ -1,5 +1,6 @@
 // Chladni figures: sand on a vibrating plate collects along the still lines
-// where standing waves cancel out. The mode pair crossfades slowly, so the
+// where standing waves cancel out. Grains pile there, and the few left out on
+// the moving parts hop about until they reach one. The mode pair crossfades slowly, so the
 // lines flow from one figure into the next. The cursor parts the sand, a held
 // press shoves it harder, a tap sends a ring of ripples through the plate, and
 // a pinch zooms the plate.
@@ -56,14 +57,32 @@ void mainImage(out vec4 o, in vec2 fc) {
         f += amp * sin(r * 26.0 - age * 9.0) * exp(-r * 2.4);
     }
 
-    // Lines are about one pixel wide, whatever the slope of f is.
+    // Distance to the nearest still line in output pixels, whatever the slope.
     float g = max(length(vec2(dFdx(f), dFdy(f))), 1e-5);
-    float line = 1.0 - smoothstep(0.0, 2.2 * g, abs(f));
-    float haze = exp(-abs(f) * 5.0) * 0.16;
-    float grain = 0.72 + 0.28 * hash21(floor(fc * 0.5 * iResolution.y / iOutRes.y));
+    float away = abs(f) / g * iOutRes.y / iResolution.y;
 
-    vec3 plateCol = mix(BG0H, BG0, 0.5 + 0.5 * (p.y - 0.5));
-    vec3 sand = mix(FG, accent(iTime * 0.02 + f * 0.15), 0.25);
-    vec3 col = mix(plateCol, sand, clamp(line * grain + haze, 0.0, 1.0) * 0.85);
+    // The plate: dark metal, faintly lit where it moves most.
+    vec3 col = mix(BG0H, BG0, 0.5 + 0.5 * (p.y - 0.5));
+    col = mix(col, BG1, 0.5 * smoothstep(0.2, 1.4, abs(f)));
+
+    // Sand: a grain in each small square that has one. Likely near a line,
+    // rare elsewhere, and out there it is thrown to a new place as the plate rings.
+    vec3 sand = mix(FG, accent(iTime * 0.02 + f * 0.15), 0.35);
+    vec2 px = fc * iOutRes.y / iResolution.y;
+    float bed = exp(-away * away / 120.0);
+    for (int layer = 0; layer < 2; layer++) {
+        vec2 at = px / (3.6 + float(layer) * 1.3) + float(layer) * 17.3;
+        vec2 cell = floor(at);
+        float lot = hash21(cell + 31.0 * float(layer));
+        float loose = step(lot, 0.035) * (1.0 - bed);
+        float hop = loose * floor(mod(iTime, 600.0) * 9.0 + lot * 40.0);
+        vec2 seat = 0.25 + 0.5 * hash22(cell + hop * vec2(0.37, 0.71));
+        float size = 0.24 + 0.2 * hash21(cell + 5.0);
+        // Each grain comes and goes smoothly as the figure moves under it.
+        float there = max(smoothstep(lot - 0.12, lot + 0.02, bed), loose * 0.6);
+        float grain = 1.0 - smoothstep(size - 0.12, size + 0.12, length(fract(at) - seat));
+        col = mix(col, sand * (0.75 + 0.35 * hash21(cell + 2.0)), grain * there * 0.8);
+    }
+    col = mix(col, sand, 0.18 * exp(-away / 7.0));
     o = vec4(vignette(col, centered(fc)), 1.0);
 }

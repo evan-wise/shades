@@ -1,8 +1,9 @@
 // @state scale=4 steps=8
-// Gray-Scott reaction-diffusion: two chemicals that feed and eat each other,
-// growing into calm spot lattices that slowly split and drift. The feed rate drifts
-// inside the band where spots live, and a sparse rain of seeds keeps the pattern from
-// dying out. The cursor warms a soft patch as it passes, a tap drops a bigger one,
+// Gray-Scott reaction-diffusion: two chemicals that feed and eat each other.
+// The feed and kill rates vary slowly over the screen, so it is one living skin
+// with several habits: spots that split, a winding maze and branching coral,
+// each in its own color, their borders wandering. A sparse rain of seeds keeps
+// it from dying out. The cursor warms a soft patch as it passes, a tap drops a bigger one,
 // and a press paints a line along the drag. A pinch changes the brush size.
 // The state is a quarter of the output; SCALE must match the @state line.
 #define SCALE 4.0
@@ -25,6 +26,18 @@ float segment(vec2 p, vec2 a, vec2 b) {
     return length(p - a - ba * h);
 }
 
+// Which habit a cell has: 0 maze, 0.5 spots, 1 coral.
+float regime(vec2 cell) {
+    float n = fbm(cell / 150.0 + vec2(iTime * 0.006, -iTime * 0.004));
+    return smoothstep(0.3, 0.64, n);
+}
+
+// (feed, kill) along a path that stays where patterns live.
+vec2 habit(float r) {
+    vec2 maze = vec2(0.029, 0.057), spots = vec2(0.034, 0.0638), coral = vec2(0.0545, 0.062);
+    return r < 0.5 ? mix(maze, spots, smoothstep(0.1, 0.4, r)) : mix(spots, coral, smoothstep(0.6, 0.9, r));
+}
+
 void mainState(out vec4 s, in vec2 fc) {
     if (iStep == 0) {
         // Substrate everywhere, with a few blobs of activator to start from.
@@ -35,16 +48,12 @@ void mainState(out vec4 s, in vec2 fc) {
     vec2 c = chem(fc);
     float u = c.r, v = c.g;
 
-    // Feed and kill drift slowly over the space and time, staying in the spot band.
-    float n1 = fbm(fc / 90.0 + vec2(iTime * 0.012, 0.0));
-    float n2 = noise(fc / 140.0 - vec2(0.0, iTime * 0.008));
-    float F = 0.0275 + 0.0075 * n1;
-    float k = 0.0605 + 0.0035 * n2;
+    vec2 rates = habit(regime(fc));
 
     vec2 lap = laplacian(fc, c);
     float uvv = u * v * v;
-    vec2 d = vec2(0.2097 * lap.x - uvv + F * (1.0 - u),
-                  0.105 * lap.y + uvv - (F + k) * v);
+    vec2 d = vec2(0.2097 * lap.x - uvv + rates.x * (1.0 - u),
+                  0.105 * lap.y + uvv - (rates.x + rates.y) * v);
 
     // Rain: each block of cells gets a new seed every few seconds, in a random cell.
     vec2 block = floor(fc / 28.0);
@@ -81,7 +90,9 @@ void mainImage(out vec4 o, in vec2 fc) {
     float light = 0.6 + 0.4 * dot(n, normalize(vec3(-0.4, 0.6, 0.7)));
 
     float body = smoothstep(0.02, 0.3, v);
-    vec3 col = mix(BG0H, mix(BLUE, AQUA, 0.5 * light), body);
+    float r = regime(fc / SCALE);
+    vec3 skin = r < 0.5 ? mix(PURPLE, BLUE, smoothstep(0.1, 0.4, r)) : mix(BLUE, AQUA, smoothstep(0.6, 0.9, r));
+    vec3 col = mix(BG0H, skin * (0.75 + 0.35 * light), body);
     col = mix(col, FG, 0.12 * smoothstep(0.35, 0.7, v) * light);
     o = vec4(vignette(col, centered(fc)), 1.0);
 }
