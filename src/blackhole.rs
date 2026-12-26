@@ -62,51 +62,58 @@ pub fn glsl_constants() -> String {
     .concat()
 }
 
-struct Ray {
-    /// u at each column; 1 once captured, 0 once escaped.
-    u: [f32; WIDTH],
-    /// The azimuth at which the ray leaves to infinity, if it does.
-    exit: Option<f64>,
-}
+/// Rays traced together, in lockstep. Four independent RK4 chains per step
+/// keep the arithmetic units busy, and each lane is exactly one ray.
+const LANES: usize = 4;
 
-/// Integrates one ray backwards from the camera (fourth-order Runge-Kutta).
-fn trace(b: f64) -> Ray {
+/// Integrates `LANES` rays backwards from the camera (fourth-order
+/// Runge-Kutta). Returns each ray's u at every column (1 once captured, 0 once
+/// escaped) and the azimuth at which it leaves to infinity, if it does.
+fn trace(bs: [f64; LANES]) -> ([[f32; LANES]; WIDTH], [Option<f64>; LANES]) {
     const SUBSTEPS: usize = 8;
     let h = PHI_MAX / ((WIDTH - 1) * SUBSTEPS) as f64;
     let u0 = 1.0 / CAMERA;
-    // The angle between the ray and the hole's center, for a static observer.
-    let sin = (b * u0 * (1.0 - u0).sqrt()).min(1.0);
-    let mut u = u0;
-    let mut v = u0 * (1.0 - u0).sqrt() * (1.0 - sin * sin).sqrt() / sin;
+    // The angle between each ray and the hole's center, for a static observer.
+    let sin = bs.map(|b| (b * u0 * (1.0 - u0).sqrt()).min(1.0));
+    let mut v: [f64; LANES] = std::array::from_fn(|l| u0 * (1.0 - u0).sqrt() * (1.0 - sin[l] * sin[l]).sqrt() / sin[l]);
     let accel = |u: f64| 1.5 * u * u - u;
-    let mut ray = Ray { u: [0.0; WIDTH], exit: None };
-    let mut captured = false;
-    // Past the last column, keep going until the ray's fate is known.
+    let mut u = [u0; LANES];
+    let mut captured = [false; LANES];
+    let mut exit = [None; LANES];
+    let mut columns = [[0.0f32; LANES]; WIDTH];
+    // Past the last column, keep going until every ray's fate is known.
     for step in 0..(WIDTH - 1) * SUBSTEPS * 4 {
-        if step % SUBSTEPS == 0 && step / SUBSTEPS < WIDTH {
-            ray.u[step / SUBSTEPS] = if captured { 1.0 } else { u as f32 };
-        }
-        if captured || ray.exit.is_some() {
-            if step / SUBSTEPS >= WIDTH {
-                break;
+        let column = step / SUBSTEPS;
+        if step % SUBSTEPS == 0 && column < WIDTH {
+            for l in 0..LANES {
+                columns[column][l] = if captured[l] { 1.0 } else { u[l] as f32 };
             }
-            continue;
         }
-        let (k1u, k1v) = (v, accel(u));
-        let (k2u, k2v) = (v + 0.5 * h * k1v, accel(u + 0.5 * h * k1u));
-        let (k3u, k3v) = (v + 0.5 * h * k2v, accel(u + 0.5 * h * k2u));
-        let (k4u, k4v) = (v + h * k3v, accel(u + h * k3u));
-        let next = u + h / 6.0 * (k1u + 2.0 * k2u + 2.0 * k3u + k4u);
-        v += h / 6.0 * (k1v + 2.0 * k2v + 2.0 * k3v + k4v);
-        if next <= 0.0 {
-            ray.exit = Some(h * (step as f64 + u / (u - next)));
-            u = 0.0;
-        } else {
-            captured = next >= 1.0;
-            u = next;
+        let mut live = false;
+        for l in 0..LANES {
+            if captured[l] || exit[l].is_some() {
+                continue;
+            }
+            live = true;
+            let (k1u, k1v) = (v[l], accel(u[l]));
+            let (k2u, k2v) = (v[l] + 0.5 * h * k1v, accel(u[l] + 0.5 * h * k1u));
+            let (k3u, k3v) = (v[l] + 0.5 * h * k2v, accel(u[l] + 0.5 * h * k2u));
+            let (k4u, k4v) = (v[l] + h * k3v, accel(u[l] + h * k3u));
+            let next = u[l] + h / 6.0 * (k1u + 2.0 * k2u + 2.0 * k3u + k4u);
+            v[l] += h / 6.0 * (k1v + 2.0 * k2v + 2.0 * k3v + k4v);
+            if next <= 0.0 {
+                exit[l] = Some(h * (step as f64 + u[l] / (u[l] - next)));
+                u[l] = 0.0;
+            } else {
+                captured[l] = next >= 1.0;
+                u[l] = next;
+            }
+        }
+        if !live && column >= WIDTH {
+            break;
         }
     }
-    ray
+    (columns, exit)
 }
 
 /// Radiated flux of a thin disk at each of `n` radii from R_IN to R_OUT, as a
@@ -136,32 +143,62 @@ fn disk_flux(n: usize) -> Vec<f64> {
     flux.iter().map(|f| f / peak).collect()
 }
 
-/// The table as RGBA floats, row by row: R is u, G the ray's exit azimuth and
-/// B the disk's flux by column (radius).
-pub fn table() -> Vec<f32> {
+/// The table as two R32F planes. `u` holds u per (column, row), WIDTH x HEIGHT,
+/// row-major. `aux` has stride max(WIDTH, HEIGHT): row 0 is each row's exit
+/// azimuth and row 1 the disk's flux per column. Each value is read by a
+/// single lookup, so the table is a quarter of the size of RGBA32F planes.
+pub fn planes() -> (Vec<f32>, Vec<f32>) {
     let (lo, hi) = row_range();
     let flux = disk_flux(WIDTH);
-    let mut data = Vec::with_capacity(WIDTH * HEIGHT * 4);
-    for row in 0..HEIGHT {
-        let b = impact_parameter(lo + (hi - lo) * row as f64 / (HEIGHT - 1) as f64);
-        let ray = trace(b);
-        // Only rays outside B_CRITICAL escape, and the shader only asks them.
-        let exit = ray.exit.unwrap_or(4.0 * PHI_MAX) as f32;
-        for (u, f) in ray.u.iter().zip(&flux) {
-            data.extend_from_slice(&[*u, exit, *f as f32, 0.0]);
+    let stride = WIDTH.max(HEIGHT);
+    let mut u = vec![0.0f32; WIDTH * HEIGHT];
+    let mut aux = vec![0.0f32; stride * 2];
+    for group in (0..HEIGHT).step_by(LANES) {
+        let bs = std::array::from_fn(|l| {
+            impact_parameter(lo + (hi - lo) * (group + l) as f64 / (HEIGHT - 1) as f64)
+        });
+        let (columns, exits) = trace(bs);
+        for l in 0..LANES {
+            let row = group + l;
+            // Only rays outside B_CRITICAL escape, and the shader only asks them.
+            aux[row] = exits[l].unwrap_or(4.0 * PHI_MAX) as f32;
+            for (column, lanes) in columns.iter().enumerate() {
+                u[row * WIDTH + column] = lanes[l];
+            }
         }
     }
-    data
+    for (i, f) in flux.iter().enumerate() {
+        aux[stride + i] = *f as f32;
+    }
+    (u, aux)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn exit_of(b: f64) -> Option<f64> {
+        trace([b; LANES]).1[0]
+    }
+
+    /// A lane's result does not depend on the other lanes.
+    #[test]
+    fn lanes_are_independent() {
+        let bs = [3.0, 2.0, 2.6, 20.0];
+        let (together, exits) = trace(bs);
+        for (l, &b) in bs.iter().enumerate() {
+            let (alone, exit) = trace([b; LANES]);
+            assert_eq!(exits[l], exit[0]);
+            for column in 0..WIDTH {
+                assert_eq!(together[column][l].to_bits(), alone[column][0].to_bits());
+            }
+        }
+    }
+
     #[test]
     fn critical_impact_parameter_separates_capture_from_escape() {
-        assert!(trace(B_CRITICAL - 0.001).exit.is_none());
-        assert!(trace(B_CRITICAL + 0.001).exit.is_some());
+        assert!(exit_of(B_CRITICAL - 0.001).is_none());
+        assert!(exit_of(B_CRITICAL + 0.001).is_some());
     }
 
     #[test]
@@ -170,7 +207,7 @@ mod tests {
         // 2 rs / b in all, less the part behind the camera.
         let b = 20.0;
         let psi = (b / CAMERA * (1.0 - 1.0 / CAMERA).sqrt()).asin();
-        let bend = trace(b).exit.unwrap() - (PI - psi);
+        let bend = exit_of(b).unwrap() - (PI - psi);
         let expected = (1.0 + psi.cos()) / b; // first order, from a finite distance
         assert!((bend / expected - 1.0).abs() < 0.1, "{bend} vs {expected}");
     }
@@ -185,10 +222,11 @@ mod tests {
     }
 
     #[test]
-    fn table_has_the_advertised_size() {
-        let t = table();
-        assert_eq!(t.len(), WIDTH * HEIGHT * 4);
-        assert!(t.iter().all(|v| v.is_finite()));
+    fn planes_have_the_advertised_size() {
+        let (u, aux) = planes();
+        assert_eq!(u.len(), WIDTH * HEIGHT);
+        assert_eq!(aux.len(), 2 * WIDTH.max(HEIGHT));
+        assert!(u.iter().chain(&aux).all(|v| v.is_finite()));
         let (lo, hi) = row_range();
         assert!((impact_parameter(lo) - 0.01).abs() < 1e-9 && hi > 0.0);
     }

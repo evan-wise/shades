@@ -1,6 +1,11 @@
+// @scale 0.5
 // Eroded mountain ranges at sunset, sliding past with parallax below drifting
 // clouds and a glowing sun. The cursor moves the viewpoint sideways, near ranges
 // more than far ones.
+//
+// A tap flares the sun, which fades over a few seconds. A long press sinks the sun
+// a little, and it rises again on release. Dragging slides the ranges with the
+// finger, near ones further. A swipe shears the clouds in the wind. Pinch zooms.
 const vec2 SUN = vec2(0.32, 0.10);
 
 float ridge(float x, float seed) {
@@ -55,15 +60,16 @@ vec2 erosion(vec2 p, float flank) {
 float cloud(vec2 p) {
     p.x += iTime * 0.004 + lean().x * 0.004;
     vec2 q = p * vec2(2.3, 9.0);
-    q.x += 1.6 * noise(q * 0.7);
+    q.x += 1.6 * noise(q * 0.7) + 0.05 * iGesture.x / iResolution.y * q.y;  // a gust leans the streaks
     return smoothstep(0.46, 0.80, fbm(q)) * smoothstep(-0.04, 0.12, p.y);
 }
 
-vec3 sky(vec2 uv, vec3 haze) {
+vec3 sky(vec2 uv, vec3 haze, float flare) {
     vec3 col = mix(haze, mix(BG0H, PURPLE, 0.16), smoothstep(-0.12, 0.5, uv.y));
     col = mix(col, mix(ORANGE, RED, 0.3), 0.30 * exp(-abs(uv.y - 0.02) * 9.0));
 
-    vec2 away = uv - SUN;
+    vec2 sunAt = SUN - vec2(0.0, 0.05 * iPress);
+    vec2 away = uv - sunAt;
     float d = length(away);
     vec3 warm = mix(ORANGE, YELLOW, 0.45);
     vec3 sun = LIGHT ? mix(YELLOW, vec3(1.0), 0.35) : mix(YELLOW, FG, 0.55);
@@ -72,6 +78,7 @@ vec3 sky(vec2 uv, vec3 haze) {
     col = mix(col, warm, 0.62 * exp(-d * 8.0));
     float disk = smoothstep(0.064, 0.060, d);
     col = mix(col, sun, max(disk, 0.75 * exp(-max(d - 0.062, 0.0) * 34.0)));
+    col += 0.5 * flare * warm * exp(-d * 4.0);
 
     float c = cloud(uv);
     if (c > 0.0) {
@@ -89,9 +96,16 @@ vec3 sky(vec2 uv, vec3 haze) {
 }
 
 void mainImage(out vec4 o, in vec2 fc) {
-    vec2 uv = centered(fc);
-    float aa = 1.0 / iResolution.y;
+    float zoom = exp(-clamp(0.4 * iGesture.z, -0.6, 0.6));
+    vec2 uv = centered(fc) * zoom;
+    vec2 pan = iPan / iResolution.y;
+    float aa = 1.0 / iOutRes.y;
     vec3 haze = mix(BG1, ORANGE, 0.34);
+    float flare = 0.0;
+    for (int k = 0; k < 8; k++) {
+        vec4 c = iClick[k];
+        if (c.w < 0.5 && c.z < 6.0) flare += exp(-1.2 * c.z);  // taps only
+    }
 
     // Front to back, stopping at the first range that covers the pixel. Each
     // range is lighter and slower than the one in front of it.
@@ -99,7 +113,7 @@ void mainImage(out vec4 o, in vec2 fc) {
     float open = 1.0;  // share of the pixel not covered yet
     for (int i = 3; i >= 0 && open > 0.004; i--) {
         float near = float(i) / 3.0;
-        float x = (uv.x + lean().x * mix(0.004, 0.05, near)) * mix(2.8, 1.4, near) + iTime * mix(0.002, 0.012, near) + float(i) * 17.0;
+        float x = (uv.x + lean().x * mix(0.004, 0.05, near) - pan.x * mix(0.25, 1.0, near)) * mix(2.8, 1.4, near) + iTime * mix(0.002, 0.012, near) + float(i) * 17.0;
         float top = mix(-0.06, -0.58, near) + mix(0.24, 0.36, near) * ridge(x, float(i));
         float depth = top - uv.y;
         float cover = smoothstep(-aa, aa, depth);
@@ -126,6 +140,6 @@ void mainImage(out vec4 o, in vec2 fc) {
         land += open * cover * c;
         open *= 1.0 - cover;
     }
-    vec3 col = open > 0.004 ? land + open * sky(uv, haze) : land;
-    o = vec4(vignette(col, uv), 1.0);
+    vec3 col = open > 0.004 ? land + open * sky(uv, haze, flare) : land;
+    o = vec4(vignette(col, centered(fc)), 1.0);
 }

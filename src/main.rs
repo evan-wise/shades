@@ -17,22 +17,27 @@
 //! compositor reports as hidden are not drawn. SIGUSR2 skips to the next shader.
 //! `shades-menu` picks a shader or holds one over a socket (see `control.rs`).
 //!
-//! Surfaces are rendered at the output's logical resolution and upscaled by
-//! the compositor, which is plenty for a wallpaper and keeps GPU cost low.
+//! Surfaces are rendered at the output's logical resolution, or at the render
+//! scale a shader asks for (`directives.rs`), and upscaled by the compositor,
+//! which is plenty for a wallpaper and keeps GPU cost low. Clicks, drags and
+//! gestures reach the shaders through `seat.rs` and `input.rs` (over bare desktop
+//! only: windows keep their input). `shades --bench` times the shaders (`bench.rs`).
 
+mod bench;
 mod blackhole;
 mod control;
+mod directives;
+mod gfx;
+mod input;
 mod pointer;
 mod power;
+mod seat;
 
 use std::error::Error;
-use std::ffi::c_void;
 use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use glow::HasContext;
-use khronos_egl as egl;
 use nix::errno::Errno;
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::sys::signal::{SigSet, Signal};
@@ -40,18 +45,21 @@ use nix::sys::signalfd::{SfdFlags, SignalFd};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
     wl_callback::{self, WlCallback}, wl_compositor::WlCompositor, wl_output::{self, WlOutput},
-    wl_region::WlRegion, wl_registry::{self, WlRegistry}, wl_surface::WlSurface,
+    wl_registry::{self, WlRegistry}, wl_surface::WlSurface,
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
-use wayland_egl::WlEglSurface;
+use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
     zwlr_layer_surface_v1::{self, Anchor, ZwlrLayerSurfaceV1},
 };
 
-use pointer::{Cursor, Pointer};
 use control::{Control, Request};
+use gfx::{Gfx, Inputs, View, Window, DEFAULT_PALETTE};
+use input::Input;
+use pointer::{Cursor, Pointer};
 use power::{BatteryMode, Power};
+use seat::Seat;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -65,6 +73,11 @@ struct Args {
     fade: f64,
     shuffle: bool,
     palette: Option<PathBuf>,
+    /// `--bench`: time each shader offscreen and exit.
+    bench: bool,
+    bench_size: (i32, i32),
+    bench_frames: usize,
+    bench_warmup: usize,
 }
 
 const USAGE: &str = "usage: shades (--shader FILE)... | --shader-dir DIR  [options]
@@ -77,6 +90,10 @@ const USAGE: &str = "usage: shades (--shader FILE)... | --shader-dir DIR  [optio
       --palette FILE    colors, as written by `theme` (default Gruvbox dark)
   -b, --battery MODE    on battery: pause, throttle or run (default pause)
   -l, --low-fps N       frame rate when throttled on battery (default 20)
+      --bench           time each shader offscreen (GPU ms, % of frame budget) and exit
+      --bench-size WxH  bench render size (default 1920x1080)
+      --bench-frames N  measured frames per shader (default 300)
+      --bench-warmup N  unmeasured frames per shader (default 30)
 SIGUSR1 pauses or resumes the animation; SIGUSR2 skips to the next shader. Always pauses while hyprlock is running.";
 
 fn parse_args() -> Result<Args> {
@@ -89,6 +106,10 @@ fn parse_args() -> Result<Args> {
         fade: 4.0,
         shuffle: false,
         palette: None,
+        bench: false,
+        bench_size: (1920, 1080),
+        bench_frames: 300,
+        bench_warmup: 30,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -112,6 +133,10 @@ fn parse_args() -> Result<Args> {
             "--palette" => a.palette = Some(value()?.into()),
             "-f" | "--fps" => a.fps = number()?,
             "-l" | "--low-fps" => a.low_fps = number()?,
+            "--bench" => a.bench = true,
+            "--bench-size" => a.bench_size = bench::parse_size(&value()?).ok_or(format!("bad {flag}"))?,
+            "--bench-frames" => a.bench_frames = number()? as usize,
+            "--bench-warmup" => a.bench_warmup = number()? as usize,
             "-b" | "--battery" => {
                 a.battery = match value()?.as_str() {
                     "run" => BatteryMode::Run,
@@ -130,6 +155,9 @@ fn parse_args() -> Result<Args> {
     if a.shaders.is_empty() {
         return Err("no shaders given".into());
     }
+    if a.bench && a.bench_frames == 0 {
+        return Err("--bench-frames must be at least 1".into());
+    }
     if [a.fps, a.low_fps].iter().any(|fps| !(0.1..=1000.0).contains(fps)) {
         return Err("frame rates must be between 0.1 and 1000".into());
     }
@@ -144,6 +172,16 @@ struct Scene {
     current: (usize, f32),
     /// (shader, its time, blend alpha) while crossfading into the next shader.
     incoming: Option<(usize, f32, f32)>,
+}
+
+/// Shader clocks restart from 0 after this many seconds. A float has too few
+/// digits for a clock that runs for days, so a shader that stays on screen
+/// that long jumps back once in about 28 hours; a shader periodic at that
+/// scale (none are) would not notice.
+const CLOCK_WRAP: f64 = 100_000.0;
+
+fn shader_clock(secs: f64) -> f32 {
+    (secs % CLOCK_WRAP) as f32
 }
 
 /// Decides when to crossfade between shaders. Driven by shader time, so
@@ -263,7 +301,7 @@ impl Cycle {
         }
         let fading = t - self.fade_start;
         Scene {
-            current: (self.current, (t - self.current_start) as f32),
+            current: (self.current, shader_clock(t - self.current_start)),
             incoming: (fading >= 0.0).then(|| {
                 let x = fading / self.fade;
                 (self.next, fading as f32, (x * x * (3.0 - 2.0 * x)) as f32)
@@ -273,242 +311,8 @@ impl Cycle {
 }
 
 // ---------------------------------------------------------------------------
-// EGL / GL
-// ---------------------------------------------------------------------------
-
-const VERTEX_SRC: &str = "#version 300 es
-void main() {
-    // Fullscreen triangle generated from the vertex index; no buffers needed.
-    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
-    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
-}
-";
-
-const FRAG_PREFIX: &str = "#version 300 es
-precision highp float;
-uniform vec3 iResolution;
-uniform float iTime;
-uniform float iFade;  // output alpha; < 1 while crossfading in
-uniform vec2 iMouse;  // cursor position, lightly eased
-uniform vec2 iLook;   // drifts after it, for parallax; the center if never seen
-uniform float iHover; // fades to 0 when the cursor rests or is elsewhere
-out vec4 shades_out;
-";
-
-/// Colors used without --palette.
-const DEFAULT_PALETTE: &str = include_str!("palette.glsl");
-/// Noise and color helpers, prepended to every shader.
-const COMMON_SRC: &str = include_str!("common.glsl");
-const LINE_RESET: &str = "\n#line 1\n";
-
-const FRAG_SUFFIX: &str = "
-void main() {
-    vec4 c = vec4(0.0, 0.0, 0.0, 1.0);
-    mainImage(c, gl_FragCoord.xy);
-    shades_out = vec4(c.rgb, iFade);
-}
-";
-
-const EGL_OPENGL_ES3_BIT: egl::Int = 0x0040;
-
-struct Program {
-    program: glow::Program,
-    u_resolution: Option<glow::UniformLocation>,
-    u_time: Option<glow::UniformLocation>,
-    u_fade: Option<glow::UniformLocation>,
-    u_mouse: Option<glow::UniformLocation>,
-    u_look: Option<glow::UniformLocation>,
-    u_hover: Option<glow::UniformLocation>,
-    u_wake: Option<glow::UniformLocation>,
-    uses_geodesics: bool,
-}
-
-unsafe fn upload_geodesics(gl: &glow::Context) -> Result<()> {
-    let data = blackhole::table();
-    let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_ne_bytes()).collect();
-    gl.bind_texture(glow::TEXTURE_2D, Some(gl.create_texture()?));
-    gl.tex_image_2d(
-        glow::TEXTURE_2D,
-        0,
-        glow::RGBA32F as i32,
-        blackhole::WIDTH as i32,
-        blackhole::HEIGHT as i32,
-        0,
-        glow::RGBA,
-        glow::FLOAT,
-        glow::PixelUnpackData::Slice(Some(&bytes)),
-    );
-    // Float textures are incomplete with the default (filtering) parameters.
-    for parameter in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
-        gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, glow::NEAREST as i32);
-    }
-    Ok(())
-}
-
-struct Gfx {
-    egl: egl::DynamicInstance<egl::EGL1_4>,
-    display: egl::Display,
-    config: egl::Config,
-    context: egl::Context,
-    gl: glow::Context,
-    /// One slot per shader, in cycle order; None if it failed to compile.
-    programs: Vec<Option<Program>>,
-}
-
-impl Gfx {
-    /// Sets up EGL and compiles every shader. A shader that fails is reported
-    /// and drawn as a plain background; it is an error only if none compile.
-    fn new(conn: &Connection, shader_paths: &[PathBuf], palette: &str) -> Result<Self> {
-        let egl = unsafe { egl::DynamicInstance::<egl::EGL1_4>::load_required() }
-            .map_err(|e| format!("cannot load libEGL: {e}"))?;
-        let display_ptr = conn.backend().display_ptr() as *mut c_void;
-        let display = unsafe { egl.get_display(display_ptr) }.ok_or("eglGetDisplay failed")?;
-        egl.initialize(display)?;
-        egl.bind_api(egl::OPENGL_ES_API)?;
-        let attributes = [
-            egl::SURFACE_TYPE, egl::WINDOW_BIT,
-            egl::RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-            egl::RED_SIZE, 8, egl::GREEN_SIZE, 8, egl::BLUE_SIZE, 8,
-            egl::NONE,
-        ];
-        let config =
-            egl.choose_first_config(display, &attributes)?.ok_or("no suitable EGL config")?;
-        let context =
-            egl.create_context(display, config, None, &[egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE])?;
-        // No surface yet (EGL_KHR_surfaceless_context); enough to compile shaders.
-        egl.make_current(display, None, None, Some(context))?;
-
-        let gl = unsafe {
-            glow::Context::from_loader_function(|name| {
-                egl.get_proc_address(name).map_or(std::ptr::null(), |p| p as *const c_void)
-            })
-        };
-        unsafe {
-            // Drawing needs a vertex array bound, even an empty one.
-            gl.bind_vertex_array(Some(gl.create_vertex_array()?));
-            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-            // Gruvbox bg0, shown in place of a shader that failed to compile.
-            gl.clear_color(0.157, 0.157, 0.157, 1.0);
-        }
-        let mut programs: Vec<Option<Program>> = Vec::with_capacity(shader_paths.len());
-        for path in shader_paths {
-            let src = std::fs::read_to_string(path)
-                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            let program = unsafe { build_program(&gl, palette, &src) };
-            programs.push(program.map_err(|e| eprintln!("shades: {}: {e}", path.display())).ok());
-        }
-        if programs.iter().all(Option::is_none) {
-            return Err("no shader compiled".into());
-        }
-        // Solved once, and only if a shader asks. It stays bound to unit 0,
-        // which is also every sampler's default.
-        if programs.iter().flatten().any(|p| p.uses_geodesics) {
-            unsafe { upload_geodesics(&gl)? };
-        }
-        Ok(Gfx { egl, display, config, context, gl, programs })
-    }
-
-    fn make_current(&self, surface: egl::Surface) -> Result<()> {
-        Ok(self.egl.make_current(self.display, Some(surface), Some(surface), Some(self.context))?)
-    }
-
-    fn create_window(&self, surface: &WlSurface, w: i32, h: i32) -> Result<Window> {
-        let native = WlEglSurface::new(surface.id(), w, h)?;
-        let handle = native.ptr() as egl::NativeWindowType;
-        let surface =
-            unsafe { self.egl.create_window_surface(self.display, self.config, handle, None)? };
-        // We pace frames ourselves; don't let swap block on the compositor.
-        self.make_current(surface)?;
-        self.egl.swap_interval(self.display, 0)?;
-        Ok(Window { native, surface, size: (w, h) })
-    }
-
-    fn draw(&self, window: &Window, scene: &Scene, pointer: &Pointer) -> Result<()> {
-        self.make_current(window.surface)?;
-        let gl = &self.gl;
-        let (w, h) = window.size;
-        let input = pointer.uniforms(window.size, Instant::now());
-        let pass = |idx: usize, time: f32, fade: f32| unsafe {
-            let Some(p) = &self.programs[idx] else {
-                // Mid-fade, leave the outgoing shader up until the fade ends.
-                if fade == 1.0 {
-                    gl.clear(glow::COLOR_BUFFER_BIT);
-                }
-                return;
-            };
-            gl.use_program(Some(p.program));
-            gl.uniform_3_f32(p.u_resolution.as_ref(), w as f32, h as f32, 1.0);
-            gl.uniform_1_f32(p.u_time.as_ref(), time);
-            gl.uniform_1_f32(p.u_fade.as_ref(), fade);
-            gl.uniform_2_f32(p.u_mouse.as_ref(), input.mouse[0], input.mouse[1]);
-            gl.uniform_2_f32(p.u_look.as_ref(), input.look[0], input.look[1]);
-            gl.uniform_1_f32(p.u_hover.as_ref(), input.hover);
-            gl.uniform_3_f32_slice(p.u_wake.as_ref(), &input.wake);
-            gl.draw_arrays(glow::TRIANGLES, 0, 3);
-        };
-        unsafe {
-            gl.viewport(0, 0, w, h);
-            gl.disable(glow::BLEND);
-        }
-        pass(scene.current.0, scene.current.1, 1.0);
-        if let Some((idx, time, alpha)) = scene.incoming {
-            // Blend the incoming shader over the current one; no FBOs needed.
-            unsafe { gl.enable(glow::BLEND) };
-            pass(idx, time, alpha);
-        }
-        Ok(self.egl.swap_buffers(self.display, window.surface)?)
-    }
-}
-
-unsafe fn build_program(gl: &glow::Context, palette: &str, shader_src: &str) -> Result<Program> {
-    let compile = |kind, sources: &[&str], label: &str| -> Result<glow::Shader> {
-        let shader = gl.create_shader(kind)?;
-        gl.shader_source(shader, &sources.concat());
-        gl.compile_shader(shader);
-        if !gl.get_shader_compile_status(shader) {
-            return Err(format!("{label} failed to compile:\n{}", gl.get_shader_info_log(shader)).into());
-        }
-        Ok(shader)
-    };
-    let vs = compile(glow::VERTEX_SHADER, &[VERTEX_SRC], "vertex shader")?;
-    let wake = format!("uniform vec3 iWake[{}];\n", pointer::WAKE);
-    let lut = blackhole::glsl_constants();
-    let fs = compile(
-        glow::FRAGMENT_SHADER,
-        &[FRAG_PREFIX, &wake, &lut, palette, COMMON_SRC, LINE_RESET, shader_src, FRAG_SUFFIX],
-        "fragment shader",
-    )?;
-    let program = gl.create_program()?;
-    gl.attach_shader(program, vs);
-    gl.attach_shader(program, fs);
-    gl.link_program(program);
-    if !gl.get_program_link_status(program) {
-        return Err(format!("link failed:\n{}", gl.get_program_info_log(program)).into());
-    }
-    gl.delete_shader(vs);
-    gl.delete_shader(fs);
-    Ok(Program {
-        program,
-        u_resolution: gl.get_uniform_location(program, "iResolution"),
-        u_time: gl.get_uniform_location(program, "iTime"),
-        u_fade: gl.get_uniform_location(program, "iFade"),
-        u_mouse: gl.get_uniform_location(program, "iMouse"),
-        u_look: gl.get_uniform_location(program, "iLook"),
-        u_hover: gl.get_uniform_location(program, "iHover"),
-        u_wake: gl.get_uniform_location(program, "iWake"),
-        uses_geodesics: gl.get_uniform_location(program, "iGeodesics").is_some(),
-    })
-}
-
-// ---------------------------------------------------------------------------
 // Wayland
 // ---------------------------------------------------------------------------
-
-struct Window {
-    native: WlEglSurface,
-    surface: egl::Surface,
-    size: (i32, i32),
-}
 
 struct Output {
     /// wl_registry global name; identifies the output across hotplug events.
@@ -516,6 +320,10 @@ struct Output {
     wl_output: WlOutput,
     surface: WlSurface,
     layer: ZwlrLayerSurfaceV1,
+    /// Stretches the window's buffer over the output (with wp_viewporter).
+    viewport: Option<WpViewport>,
+    /// Logical size, from the compositor's configure; (0, 0) until then.
+    size: (i32, i32),
     /// Created on the first configure event.
     window: Option<Window>,
     /// The compositor has yet to ask for another frame. It doesn't ask while
@@ -525,6 +333,7 @@ struct Output {
     /// Top left corner in the compositor's global coordinates.
     position: (i32, i32),
     pointer: Pointer,
+    input: Input,
 }
 
 impl Output {
@@ -532,32 +341,49 @@ impl Output {
         self.window.is_some() && !self.awaiting_frame
     }
 
-    fn draw(&mut self, gfx: &Gfx, scene: &Scene, qh: &QueueHandle<App>) -> Result<()> {
-        let Some(window) = &self.window else { return Ok(()) };
+    fn draw(&mut self, gfx: &mut Gfx, scene: &Scene, qh: &QueueHandle<App>, scaling: bool, now: Instant) -> Result<()> {
+        let Some(window) = &mut self.window else { return Ok(()) };
         if !self.awaiting_frame {
             self.surface.frame(qh, self.name); // committed by the buffer swap
             self.awaiting_frame = true;
         }
-        gfx.draw(window, scene, &self.pointer)
+        let limit = [self.size.0 as f32 / 2.0, self.size.1 as f32 / 2.0];
+        self.input.frame(now, limit);
+        let inputs = Inputs {
+            pointer: self.pointer.uniforms(self.size, now),
+            events: self.input.uniforms(now),
+        };
+        if !gfx.draw(window, View { key: self.name, logical: self.size, scaling }, scene, &inputs)? {
+            // No buffer swap, so commit the frame request or it is never answered.
+            self.surface.commit();
+        }
+        Ok(())
     }
 
     fn track(&mut self, cursor: Option<(f32, f32)>, now: Instant) {
-        let Some(window) = &self.window else { return };
+        if self.window.is_none() {
+            return;
+        }
         let (x, y) = self.position;
         let local = cursor.map(|c| (c.0 - x as f32, c.1 - y as f32));
-        self.pointer.update(local, window.size, now);
+        self.pointer.update(local, self.size, now);
     }
 }
 
 struct App {
     compositor: WlCompositor,
     layer_shell: ZwlrLayerShellV1,
+    /// Lets shaders render below full size; without it they always render at full size.
+    viewporter: Option<WpViewporter>,
+    seat: Seat,
     outputs: Vec<Output>,
     gfx: Gfx,
     shader_time: f64,
     last_draw: Instant,
     cycle: Cycle,
     cursor: Cursor,
+    /// Last cursor query, and when it was made.
+    cursor_asked: Option<(Instant, Option<(f32, f32)>)>,
     /// Shader names (file stems), in cycle order.
     names: Vec<String>,
     /// Where a held shader's name is kept across restarts.
@@ -567,6 +393,10 @@ struct App {
 }
 
 impl App {
+    fn scaling(&self) -> bool {
+        self.viewporter.is_some()
+    }
+
     fn add_output(&mut self, registry: &WlRegistry, name: u32, version: u32, qh: &QueueHandle<App>) {
         let wl_output: WlOutput = registry.bind(name, version.min(3), qh, name);
         let surface = self.compositor.create_surface(qh, ());
@@ -581,29 +411,37 @@ impl App {
         layer.set_size(0, 0);
         layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
         layer.set_exclusive_zone(-1);
-        // Empty input region so the wallpaper never intercepts pointer events.
-        let empty = self.compositor.create_region(qh, ());
-        surface.set_input_region(Some(&empty));
-        empty.destroy();
+        // The whole surface takes input, so that bare desktop clicks and touches
+        // reach it (windows above it keep theirs).
+        surface.set_input_region(None);
+        let viewport = self.viewporter.as_ref().map(|v| v.get_viewport(&surface, qh, ()));
         surface.commit();
+        let now = Instant::now();
         self.outputs.push(Output {
             name,
             wl_output,
             surface,
             layer,
+            viewport,
+            size: (0, 0),
             window: None,
             awaiting_frame: false,
-            next_draw: Instant::now(),
+            next_draw: now,
             position: (0, 0),
-            pointer: Pointer::new(Instant::now()),
+            pointer: Pointer::new(now),
+            input: Input::new(now),
         });
     }
 
     fn remove_output(&mut self, name: u32) {
         let Some(i) = self.outputs.iter().position(|o| o.name == name) else { return };
         let out = self.outputs.remove(i);
+        self.gfx.forget_output(name);
         if let Some(window) = out.window {
-            let _ = self.gfx.egl.destroy_surface(self.gfx.display, window.surface);
+            self.gfx.destroy_window(window);
+        }
+        if let Some(viewport) = out.viewport {
+            viewport.destroy();
         }
         out.layer.destroy();
         out.surface.destroy();
@@ -613,16 +451,19 @@ impl App {
     }
 
     fn configure(&mut self, name: u32, w: i32, h: i32, qh: &QueueHandle<App>) -> Result<()> {
+        let scene = self.cycle.scene(self.shader_time);
+        let scaling = self.scaling();
         let Some(out) = self.outputs.iter_mut().find(|o| o.name == name) else { return Ok(()) };
-        if let Some(window) = &mut out.window {
-            window.native.resize(w, h, 0, 0);
-            window.size = (w, h);
-        } else {
+        out.size = (w, h);
+        if let Some(viewport) = &out.viewport {
+            viewport.set_destination(w, h);
+        }
+        if out.window.is_none() {
             out.window = Some(self.gfx.create_window(&out.surface, w, h)?);
         }
         // Always render once (even while paused) so the surface is mapped and
         // shows a frame.
-        out.draw(&self.gfx, &self.cycle.scene(self.shader_time), qh)
+        out.draw(&mut self.gfx, &scene, qh, scaling, Instant::now())
     }
 
     /// Skips to the next shader. If the animation is stopped, this draws the
@@ -636,8 +477,9 @@ impl App {
     fn redraw_if_stopped(&mut self, animate: bool, qh: &QueueHandle<App>) -> Result<()> {
         if !animate {
             let scene = self.cycle.scene(self.shader_time);
+            let (scaling, now) = (self.scaling(), Instant::now());
             for out in &mut self.outputs {
-                out.draw(&self.gfx, &scene, qh)?;
+                out.draw(&mut self.gfx, &scene, qh, scaling, now)?;
             }
         }
         Ok(())
@@ -697,23 +539,45 @@ impl App {
         }
     }
 
-    /// Draws every output that is ready for its next frame.
-    fn draw_due(&mut self, period: Duration, qh: &QueueHandle<App>) -> Result<()> {
+    /// Draws every output that is ready for its next frame, at `fps` at most
+    /// (less if the shader on screen asks for less).
+    fn draw_due(&mut self, fps: f64, qh: &QueueHandle<App>) -> Result<()> {
         let now = Instant::now();
-        let mut due = self.outputs.iter_mut().filter(|o| o.ready() && o.next_draw <= now).peekable();
-        if due.peek().is_none() {
+        let due: Vec<usize> = (0..self.outputs.len())
+            .filter(|&i| self.outputs[i].ready() && self.outputs[i].next_draw <= now)
+            .collect();
+        if due.is_empty() {
             return Ok(());
         }
+        let fps = fps.min(self.gfx.fps_cap(&self.cycle.scene(self.shader_time)));
+        let period = Duration::from_secs_f64(1.0 / fps);
         // Time advances only while we are rendering: a pause or a long stall
         // must not make the animation jump.
         let dt = now.duration_since(self.last_draw).min(period.max(Duration::from_millis(100)));
         self.last_draw = now;
         self.shader_time += dt.as_secs_f64();
         let scene = self.cycle.scene(self.shader_time);
-        let cursor = self.cursor.position();
-        for out in due {
+        // A cursor that something responds to is asked for every frame; otherwise
+        // every QUIET_EVERY is enough to notice it moving.
+        let moving = due.iter().any(|&i| !self.outputs[i].pointer.quiet());
+        let every = if moving && self.gfx.responds_to_pointer(&scene) {
+            Duration::from_millis(15)
+        } else {
+            pointer::QUIET_EVERY
+        };
+        let cursor = match self.cursor_asked {
+            Some((at, pos)) if now.duration_since(at) < every => pos,
+            _ => {
+                let pos = self.cursor.position();
+                self.cursor_asked = Some((now, pos));
+                pos
+            }
+        };
+        let scaling = self.scaling();
+        for i in due {
+            let out = &mut self.outputs[i];
             out.track(cursor, now);
-            out.draw(&self.gfx, &scene, qh)?;
+            out.draw(&mut self.gfx, &scene, qh, scaling, now)?;
             // Keep to a steady beat unless we have fallen behind.
             out.next_draw = (out.next_draw + period).max(now);
         }
@@ -754,7 +618,11 @@ impl Dispatch<ZwlrLayerSurfaceV1, u32> for App {
                 layer.ack_configure(serial);
                 if width > 0 && height > 0 {
                     if let Err(e) = app.configure(*name, width as i32, height as i32, qh) {
-                        app.error = Some(e);
+                        if gfx::is_fatal(e.as_ref()) {
+                            app.error = Some(e);
+                        } else {
+                            app.gfx.report(e.as_ref());
+                        }
                     }
                 }
             }
@@ -804,7 +672,7 @@ macro_rules! ignore_events {
         }
     )*};
 }
-ignore_events!(WlCompositor, WlRegion, WlSurface, ZwlrLayerShellV1);
+ignore_events!(WlCompositor, WlSurface, ZwlrLayerShellV1, WpViewporter, WpViewport);
 
 // ---------------------------------------------------------------------------
 // Main loop
@@ -830,24 +698,26 @@ fn run(args: &Args) -> Result<()> {
             .ok()
     });
     let gfx = Gfx::new(&conn, &args.shaders, palette.as_deref().unwrap_or(DEFAULT_PALETTE))?;
+    let names: Vec<String> = gfx.names().to_vec();
     let compositor: WlCompositor = globals.bind(&qh, 4..=6, ())?;
     let layer_shell: ZwlrLayerShellV1 =
         globals.bind(&qh, 1..=4, ()).map_err(|_| "compositor lacks wlr-layer-shell")?;
+    let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
+    let seat = Seat::bind(&globals, &qh);
     let seed = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64 | 1);
     let mut app = App {
         compositor,
         layer_shell,
+        viewporter,
+        seat,
         outputs: Vec::new(),
         gfx,
         shader_time: 0.0,
         last_draw: Instant::now(),
-        cycle: Cycle::new(args.shaders.len(), args.cycle, args.fade, args.shuffle.then_some(seed)),
+        cycle: Cycle::new(names.len(), args.cycle, args.fade, args.shuffle.then_some(seed)),
         cursor: Cursor::open(),
-        names: args
-            .shaders
-            .iter()
-            .map(|p| p.file_stem().unwrap_or_default().to_string_lossy().into_owned())
-            .collect(),
+        cursor_asked: None,
+        names,
         held_file: std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
             .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state")))
@@ -884,7 +754,7 @@ fn run(args: &Args) -> Result<()> {
         }
         if animate {
             let fps = if power.throttled() { args.low_fps } else { args.fps };
-            app.draw_due(Duration::from_secs_f64(1.0 / fps), &qh)?;
+            app.draw_due(fps, &qh)?;
         }
         queue.flush()?;
         let Some(guard) = queue.prepare_read() else { continue };
@@ -927,7 +797,7 @@ fn run(args: &Args) -> Result<()> {
                         power.toggle();
                         animate = animating(&power);
                     }
-                    Signal::SIGUSR2 => app.skip(animate, &qh)?,
+                    Signal::SIGUSR2 => tolerate(app.skip(animate, &qh), &mut app.gfx)?,
                     _ => return Ok(()),
                 }
             }
@@ -941,8 +811,20 @@ fn run(args: &Args) -> Result<()> {
                     reply
                 })
             });
-            result?;
+            tolerate(result, &mut app.gfx)?;
         }
+    }
+}
+
+/// Passes on a fatal error. Any other error has already cost its frame, and
+/// is printed here instead of ending the wallpaper.
+fn tolerate(result: Result<()>, gfx: &mut Gfx) -> Result<()> {
+    match result {
+        Err(e) if !gfx::is_fatal(e.as_ref()) => {
+            gfx.report(e.as_ref());
+            Ok(())
+        }
+        other => other,
     }
 }
 
@@ -951,7 +833,8 @@ fn main() {
         eprintln!("shades: {e}\n{USAGE}");
         std::process::exit(2);
     });
-    if let Err(e) = run(&args) {
+    let result = if args.bench { bench::run(&args) } else { run(&args) };
+    if let Err(e) = result {
         eprintln!("shades: {e}");
         std::process::exit(1);
     }
@@ -960,6 +843,25 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use khronos_egl as egl;
+
+    #[test]
+    fn shader_clock_wraps_before_f32_loses_precision() {
+        assert_eq!(shader_clock(12.5), 12.5);
+        let day = 86_400.0 * 3.0 + 0.25;
+        assert!((shader_clock(day) - 59_200.25).abs() < 1e-2);
+        assert!(shader_clock(CLOCK_WRAP * 7.0 + 1.5) < CLOCK_WRAP as f32);
+    }
+
+    #[test]
+    fn only_context_loss_is_fatal() {
+        let fatal: Box<dyn Error> = Box::new(egl::Error::ContextLost);
+        assert!(gfx::is_fatal(fatal.as_ref()));
+        let other: Box<dyn Error> = Box::new(egl::Error::BadSurface);
+        assert!(!gfx::is_fatal(other.as_ref()));
+        let text: Box<dyn Error> = "render target incomplete".into();
+        assert!(!gfx::is_fatal(text.as_ref()));
+    }
 
     #[test]
     fn single_shader_never_fades() {

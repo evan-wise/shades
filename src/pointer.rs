@@ -6,9 +6,14 @@
 //! compositors the wallpapers simply don't react.
 
 use std::io::{Read, Write};
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use nix::errno::Errno;
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+use nix::sys::socket::{connect, socket, AddressFamily, SockFlag, SockType, UnixAddr};
 
 /// Length of the trail of recent positions; also the size of `iWake`.
 pub const WAKE: usize = 24;
@@ -21,6 +26,9 @@ const WAKE_EVERY: f32 = 0.12;
 const WAKE_SPACING: f32 = 0.045;
 /// Seconds without movement before the cursor stops counting as present.
 const IDLE: f32 = 3.0;
+/// How often the cursor is asked for while nothing responds to it. Movement is
+/// noticed within this long, which the eased hover and wake fade hide.
+pub const QUIET_EVERY: Duration = Duration::from_millis(100);
 
 pub struct Cursor {
     socket: Option<PathBuf>,
@@ -36,14 +44,61 @@ impl Cursor {
 
     /// Position in the compositor's global logical coordinates.
     pub fn position(&self) -> Option<(f32, f32)> {
-        let mut stream = UnixStream::connect(self.socket.as_ref()?).ok()?;
-        // A busy compositor must not stall the animation.
-        stream.set_read_timeout(Some(Duration::from_millis(10))).ok()?;
+        let deadline = Instant::now() + IPC_TIMEOUT;
+        let mut stream = connect_by(self.socket.as_ref()?, deadline)?;
+        // A busy compositor must not stall the animation: every step, the
+        // connect, the write and the read, shares one deadline.
+        stream.set_write_timeout(Some(deadline.checked_duration_since(Instant::now())?)).ok()?;
         stream.write_all(b"cursorpos").ok()?;
         let mut reply = String::new();
-        stream.read_to_string(&mut reply).ok()?;
+        let mut buf = [0u8; 256];
+        loop {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            stream.set_read_timeout(Some(left)).ok()?;
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    reply.push_str(std::str::from_utf8(&buf[..n]).ok()?);
+                    if reply.len() > 256 {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
         parse(&reply)
     }
+}
+
+/// Upper bound on one cursor query, connect included.
+const IPC_TIMEOUT: Duration = Duration::from_millis(10);
+
+/// Connects to a unix socket without blocking past `deadline`. A full listen
+/// backlog makes a blocking connect wait; this one gives up instead.
+fn connect_by(path: &Path, deadline: Instant) -> Option<UnixStream> {
+    let fd = socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+        None,
+    )
+    .ok()?;
+    let addr = UnixAddr::new(path).ok()?;
+    match connect(fd.as_raw_fd(), &addr) {
+        Ok(()) => {}
+        Err(Errno::EINPROGRESS | Errno::EAGAIN) => {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            let mut fds = [PollFd::new(fd.as_fd(), PollFlags::POLLOUT)];
+            let ready = poll(&mut fds, PollTimeout::try_from(left).ok()?).ok()?;
+            if ready == 0 || fds[0].revents()?.contains(PollFlags::POLLERR) {
+                return None;
+            }
+        }
+        Err(_) => return None,
+    }
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false).ok()?;
+    Some(stream)
 }
 
 fn parse(reply: &str) -> Option<(f32, f32)> {
@@ -90,6 +145,11 @@ impl Pointer {
             wake: [None; WAKE],
             newest: 0,
         }
+    }
+
+    /// True when the cursor has rested for a while and nothing shows it.
+    pub fn quiet(&self) -> bool {
+        self.idle >= IDLE && self.hover < 0.01
     }
 
     /// `cursor` is relative to the output's top left corner.
@@ -172,6 +232,47 @@ fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixListener;
+
+    fn socket_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("shades-test-{}-{tag}.sock", std::process::id()))
+    }
+
+    #[test]
+    fn a_silent_compositor_costs_at_most_the_ipc_timeout() {
+        let path = socket_path("silent");
+        let _ = std::fs::remove_file(&path);
+        // Listens but never answers: the query must give up on its own.
+        let _listener = UnixListener::bind(&path).unwrap();
+        let cursor = Cursor { socket: Some(path.clone()) };
+        let start = Instant::now();
+        assert_eq!(cursor.position(), None);
+        assert!(start.elapsed() < Duration::from_millis(500), "took {:?}", start.elapsed());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_compositor_reply_is_read_in_full() {
+        let path = socket_path("reply");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = [0u8; 9];
+            conn.read_exact(&mut request).unwrap();
+            conn.write_all(b"640, 360\n").unwrap();
+        });
+        let cursor = Cursor { socket: Some(path.clone()) };
+        assert_eq!(cursor.position(), Some((640.0, 360.0)));
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_missing_socket_is_no_position() {
+        let cursor = Cursor { socket: Some(socket_path("missing")) };
+        assert_eq!(cursor.position(), None);
+    }
 
     const SIZE: (i32, i32) = (1000, 500);
 

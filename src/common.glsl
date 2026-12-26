@@ -21,12 +21,32 @@ vec2 lean() {
     return centered(iLook);
 }
 
+// Text legibility. A window sits over the wallpaper with its own background, so any part of the
+// wallpaper brighter than the dark page (or darker than the light page) lowers the contrast of text on it.
+// Dark themes: highlights above sRGB 0.25 roll off toward 0.38. Light themes: only the blackest shadows (below sRGB 0.30) are lifted.
+// Colors move toward the page background (BG0), so hue is kept and the midtones are untouched.
+vec3 calm(vec3 col) {
+    const vec3 W = vec3(0.2126, 0.7152, 0.0722);
+    float y = dot(col, W), yb = dot(BG0, W);
+    float yt = y;
+    if (LIGHT) {
+        float d = 1.0 - y;
+        if (d > 0.70) yt = 1.0 - (0.70 + 0.10 * (1.0 - exp(-(d - 0.70) / 0.10)));
+    } else if (y > 0.25) {
+        yt = 0.25 + 0.13 * (1.0 - exp(-(y - 0.25) / 0.13));
+    }
+    if (abs(y - yb) < 1e-3) return col;
+    return mix(col, BG0, clamp((y - yt) / (y - yb), 0.0, 1.0));
+}
+
 // Darkens the corners (only faintly in light themes), and dithers by one 8-bit step so that the dark gradients
-// don't band. Meant to be the last thing applied to a color.
+// don't band. Meant to be the last thing applied to a color; it also keeps text legible (calm).
 vec3 vignette(vec3 col, vec2 uv) {
+    col = calm(col);
     float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
     return col * (1.0 - (LIGHT ? 0.08 : 0.25) * smoothstep(0.2, 1.3, length(uv))) + (dither - 0.5) / 255.0;
 }
+
 
 // Hashes without sine (Dave Hoskins). Inputs wrap at 1024 so that they keep
 // enough precision after days of scrolling.
