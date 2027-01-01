@@ -1,0 +1,34 @@
+# Settings for shades-deck. Copy to ~/.config/shades/deck.toml and keep only what
+# you change; these are the defaults, apart from the commented lines. Restart it
+# after a change. Styles go in ~/.config/shades/deck.css, over deck/src/style.css.
+
+# Colors, as GTK @define-color lines. bin/theme in the dotfiles writes this one.
+colors = "~/.config/theme/generated/waybar.css"
+
+clock_24h = true
+weather = true                    # from open-meteo.com, which needs no account
+# place = "40.71,-74.01"          # default: the main city of your time zone
+# place_name = "New York"
+# units = "imperial"              # default: by locale
+
+headlines = 8                     # from each feed
+clips = 30                        # clipboard texts remembered, never on disk
+
+# Cards: windows, clipboard, news, clock, settings.
+[[columns]]
+width = 5
+cards = ["windows", "clipboard"]
+
+[[columns]]
+width = 3
+cards = ["clock", "news", "settings"]
+
+# RSS or Atom. Reuters and AP have no public feeds any more, so the defaults are
+# Google News's listings of their sites.
+[[feeds]]
+name = "Reuters"
+url = "https://news.google.com/rss/search?q=when:24h+site:reuters.com&hl=en-US&gl=US&ceid=US:en"
+
+[[feeds]]
+name = "AP News"
+url = "https://news.google.com/rss/search?q=when:24h+site:apnews.com/article&hl=en-US&gl=US&ceid=US:en"

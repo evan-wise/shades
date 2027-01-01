@@ -1,0 +1,52 @@
+# Recipes for shades-forge. Copy to ~/.config/shades/forge.toml.
+#
+# Commands are lists of words, and no shell reads them; for pipes, use
+# ["sh", "-c", "..."].
+
+# Colors to test new shaders with; the same file as `shades --palette`.
+palette = "~/.config/theme/generated/palette.glsl"
+
+# An agent is any command that reads a prompt on stdin and prints a shader. Give
+# it no tools: it needs none, and the context may quote strangers (an invitation,
+# a song title). What the context commands print goes to the agent's provider.
+[harness]
+claude = ["~/.local/bin/claude", "-p", "--tools", "", "--strict-mcp-config", "--no-session-persistence"]
+codex = ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "-"]
+# Stays on this machine, but small models seldom write a good shader.
+local = ["ollama", "run", "gemma4:12b"]
+
+# Each morning, a picture of the day ahead. If the computer is asleep or off at
+# that time, it runs when it is next awake.
+[recipe.today]
+daily = "07:00"
+harness = "claude"
+context = [
+    ["date", "+%A %-d %B %Y"],
+    ["khal", "list", "today", "1d"],  # or any command that prints your plans
+]
+prompt = """
+Make a wallpaper for my day, from the plans below. Let its shape set the
+composition: a packed day is busier, an open one is calm, and a big event is a
+focal point.
+"""
+
+# A new one as the music changes: once a track has played for 20 seconds, and at
+# most every 15 minutes.
+[recipe.listening]
+watch = ["playerctl", "--follow", "metadata", "--format", "{{artist}} - {{title}} ({{album}})"]
+settle = "20s"
+at_most_every = "15m"
+harness = "claude"
+context = [["shades-forge", "listen", "8"]]
+prompt = """
+Make a wallpaper that looks the way this music sounds. Take the pace of its
+motion from the tempo (slowed four to eight times), its weight from the bass and
+its texture from the treble.
+"""
+
+# By hand, with the idea as an argument:
+#   shades-forge run idea "tide pools at dusk"
+[recipe.idea]
+harness = "claude"
+prompt = "Make a wallpaper of the event below."
+then = ["notify-send", "shades", "A new wallpaper is up"]

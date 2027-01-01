@@ -1,0 +1,10 @@
+[package]
+name = "shades-forge"
+version = "0.1.0"
+edition = "2021"
+description = "Has a coding agent write shaders for shades when something happens"
+
+[dependencies]
+nix = { version = "0.29", features = ["signal"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1"

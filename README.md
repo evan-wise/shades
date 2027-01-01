@@ -9,6 +9,58 @@ cargo build --release
 target/release/shades --shader-dir shaders
 ```
 
-See `shades --help` for the options.
+See `shades --help` for the options. A running one takes requests on a socket
+(`src/control.rs`): switch or load a shader, pause, night colors, a red screen.
+
+Two more programs live here. Neither is built by a plain `cargo build`.
+
+## shades-forge: wallpapers written for the occasion
+
+Has a coding agent write a shader when something happens: in the morning from
+your day's plans, as the music changes, or when you ask.
+
+```sh
+cargo build --release -p shades-forge
+mkdir -p ~/.config/shades && cp forge/forge.example.toml ~/.config/shades/forge.toml
+shades-forge prompt today           # see exactly what would be sent, and send nothing
+shades-forge run idea "tide pools at dusk"
+shades-forge watch                  # wait for the triggers
+```
+
+A recipe is a trigger (a time, an interval, or each line some command prints),
+commands whose output is the context, a prompt, and an agent, which is any command
+that reads a prompt and prints a shader. What comes back has to pass
+`shades --check`: it compiles, is not blank, moves, and is cheap enough. If not,
+the agent gets the error and another try. New shaders go to
+`~/.local/share/shades/shaders` and straight to the running wallpaper.
+
+What the context commands print is sent to the agent's provider. Give the agent no
+tools, as the example does, since that text can come from strangers.
+
+## shades-deck: a glassy overlay
+
+Open windows by workspace, clipboard history with an editor, news, clock and
+weather, and switches for the wallpaper, with vim's keys. Needs GTK 4 and
+`gtk4-layer-shell`; also uses `wl-clipboard` and `curl`. The windows card needs
+Hyprland 0.53 or later.
+
+```sh
+cargo build --release -p shades-deck
+shades-deck            # in the background, from your session
+shades-deck toggle     # from a key binding
+```
+
+`deck/deck.example.toml` has the settings, such as feeds, place and layout. Colors
+come from a file of GTK `@define-color` lines, and `~/.config/shades/deck.css`
+overrides anything in `deck/src/style.css`. For the glass, let Hyprland blur it:
+
+```lua
+hl.layer_rule({ name = "deck", match = { namespace = "^shades-deck$" }, blur = true, ignore_alpha = 0.6 })
+```
+
+It fetches the feeds (by default from Google News) and the weather (from
+open-meteo.com, for `place`, or else your time zone's main city) when opened, and
+at most every 10 to 15 minutes. Clipboard history stays in memory, and what password
+managers mark as sensitive is left out.
 
 Split out of my dotfiles, which hold the service, key bindings and menu.
