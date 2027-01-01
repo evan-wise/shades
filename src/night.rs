@@ -5,6 +5,9 @@
 //! nothing, keeps blacks black, and stays out of screenshots. The compositor
 //! restores the tables when shades exits.
 //!
+//! A red screen, for eyes adapted to the dark, works the same way at any hour. It
+//! shows each picture's red channel alone, so pure greens and blues go black.
+//!
 //! The change follows the sun (`sky.rs`): it begins shortly before sunset, is
 //! complete at the end of civil twilight, and reverses around sunrise.
 
@@ -32,6 +35,8 @@ const COMPLETE: f64 = -6.0;
 /// Fastest change, in mireds a second, for a toggle or waking from sleep. The
 /// sun itself takes most of an hour.
 const RATE: f64 = 35.0;
+/// Seconds to turn the screen red, or back.
+const RED_FADE: f64 = 0.6;
 const FRAME: Duration = Duration::from_millis(33);
 const REST: Duration = Duration::from_secs(15);
 
@@ -40,8 +45,24 @@ struct Screen {
     control: ZwlrGammaControlV1,
     /// Entries per channel, once the compositor has said.
     size: Option<usize>,
-    /// The mireds last set.
-    set: Option<f64>,
+    /// The tint last set.
+    set: Option<Tint>,
+}
+
+/// What the tables do to the screen's white.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Tint {
+    /// Equal steps in mireds look equal, unlike kelvin.
+    mired: f64,
+    /// 0 leaves green and blue, 1 takes them away.
+    red: f64,
+}
+
+impl Tint {
+    fn white(self) -> [f64; 3] {
+        let [r, g, b] = whitepoint(1e6 / self.mired);
+        [r, g * (1.0 - self.red), b * (1.0 - self.red)]
+    }
 }
 
 pub struct Night {
@@ -49,8 +70,9 @@ pub struct Night {
     /// Kelvin at night; 0 never changes anything.
     kelvin: f64,
     pub off: bool,
-    /// What is showing now. Equal steps in mireds look equal, unlike kelvin.
-    mired: f64,
+    pub red: bool,
+    /// What is showing now.
+    tint: Tint,
     stepped: Instant,
     due: Instant,
     screens: Vec<Screen>,
@@ -67,7 +89,7 @@ impl Night {
             eprintln!("shades: the compositor lacks wlr-gamma-control, so no night colors");
         }
         let now = Instant::now();
-        Night { manager, kelvin, off: false, mired: mired(DAY), stepped: now, due: now, screens: Vec::new() }
+        Night { manager, kelvin, off: false, red: false, tint: Tint { mired: mired(DAY), red: 0.0 }, stepped: now, due: now, screens: Vec::new() }
     }
 
     pub fn add(&mut self, name: u32, output: &WlOutput, qh: &QueueHandle<App>) {
@@ -91,12 +113,13 @@ impl Night {
         (!self.screens.is_empty()).then_some(self.due)
     }
 
-    pub fn toggle(&mut self) {
-        self.off = !self.off;
-        self.wake();
+    /// Whether there is a screen whose colors can be changed.
+    pub fn available(&self) -> bool {
+        !self.screens.is_empty()
     }
 
-    fn wake(&mut self) {
+    /// Brings the next `step` forward, after a change to `off` or `red`.
+    pub fn wake(&mut self) {
         self.stepped = Instant::now();
         self.due = self.stepped;
     }
@@ -109,15 +132,17 @@ impl Night {
         let goal = if self.off { mired(DAY) } else { target(sine, self.kelvin) };
         let dt = now.duration_since(self.stepped).min(FRAME * 2).as_secs_f64();
         self.stepped = now;
-        self.mired += (goal - self.mired).clamp(-RATE * dt, RATE * dt);
-        self.due = now + if self.mired == goal { REST } else { FRAME };
-        let white = whitepoint(1e6 / self.mired);
+        let goal = Tint { mired: goal, red: f64::from(u8::from(self.red)) };
+        self.tint.mired += (goal.mired - self.tint.mired).clamp(-RATE * dt, RATE * dt);
+        self.tint.red += (goal.red - self.tint.red).clamp(-dt / RED_FADE, dt / RED_FADE);
+        self.due = now + if self.tint == goal { REST } else { FRAME };
+        let white = self.tint.white();
         for screen in &mut self.screens {
-            let Some(size) = screen.size.filter(|_| screen.set != Some(self.mired)) else { continue };
+            let Some(size) = screen.size.filter(|_| screen.set != Some(self.tint)) else { continue };
             match table(size, white) {
                 Ok(file) => {
                     screen.control.set_gamma(file.as_fd());
-                    screen.set = Some(self.mired);
+                    screen.set = Some(self.tint);
                 }
                 Err(e) => eprintln!("shades: cannot set night colors: {e}"),
             }
@@ -262,6 +287,13 @@ mod tests {
             }
             last = next;
         }
+    }
+
+    #[test]
+    fn red_takes_away_the_other_channels() {
+        let day = mired(DAY);
+        assert_eq!(Tint { mired: day, red: 1.0 }.white(), [1.0, 0.0, 0.0]);
+        assert_eq!(Tint { mired: day, red: 0.0 }.white(), whitepoint(1e6 / day));
     }
 
     #[test]

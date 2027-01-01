@@ -1,15 +1,17 @@
-// @state size=2048x72 steps=1 fmt=32 rate=30
-// @points n=2048 k=41 blend=alpha
-// Particle Life: 2048 particles of five kinds. Each kind attracts or repels every
-// other kind at a distance, from a rule table that is redrawn every 120 s, so the
-// clusters that form reorganise into new shapes. Same-kind attraction keeps the
+// @state size=1600x72 steps=1 fmt=32 rate=30
+// @points n=1600 k=22 blend=alpha
+// Particle Life: 1600 particles of five kinds. Each kind attracts or repels every
+// other kind at a distance. Every kind hunts the next one and shies from the one before, and
+// since the chased does not chase back, nothing settles: cells form, split, and swim after each
+// other. The rules drift slowly, so the habits change over minutes. Same-kind attraction keeps the
 // organisms together. Particles jitter and drift on a slow current; a cursor
 // attracts (repels while pressed), clicks scatter, and swipes push the water. A
-// wandering stone is an obstacle that the particles flow around. Trails, heads and
-// halos show the depth layers, and the density of particles lights the background.
-#define NP 2048
+// wandering pebble is an obstacle that the particles flow around. Every organism
+// lights the water around it in its own colors, and the same light, magnified, gives the large
+// ones far below, out of focus.
+#define NP 1600
 #define RP 40        // history rows: row r is the position r frames ago
-#define KH 40        // trail points drawn per particle; row KH is the halo
+#define KH 21        // trail points drawn per particle, one for every second row; point KH is the halo
 #define GW 64        // density grid, stored in rows RP.. of the state
 #define GH 32
 #define SPECIES 5
@@ -22,18 +24,21 @@ vec4 pfetch(int i, int r) { return texelFetch(iState, ivec2(i, r), 0); }
 vec2 wd(vec2 a, vec2 b) { vec2 L = iOutRes.xy; vec2 d = b - a; return d - L * floor(d / L + 0.5); }
 float depth(int i) { return mix(0.35, 1.0, hash21(vec2(float(i), 2.3))); }
 int kind(int i) { return i % SPECIES; }
+vec3 color(int kind) { return kind == 0 ? BLUE : kind == 1 ? AQUA : kind == 2 ? YELLOW : kind == 3 ? ORANGE : PURPLE; }
 
-// Bird or particle i as it was `row` ticks ago, carried on toward the tick after
+// Particle i as it was `row` ticks ago, carried on toward the tick after
 // by the part of a tick this frame is past it, so that it moves at any frame rate.
 vec2 past(int i, int row) {
     vec2 older = pfetch(i, min(row + 1, RP - 1)).xy;
     return older + wd(older, pfetch(i, row).xy) * iBlend;
 }
 
-// Attraction (positive) or repulsion (negative) between two kinds, redrawn per epoch.
-// Symmetric, so that forces balance and no cluster drifts off the screen.
-float rule(int a, int b, float epoch) {
-    return hash21(vec2(float(min(a, b) * SPECIES + max(a, b)), epoch * 7.0 + 0.5)) * 2.0 - 1.0;
+// Attraction (positive) or repulsion (negative) of kind a by kind b. Not symmetric: that is what
+// keeps them moving.
+float rule(int a, int b) {
+    int ahead = (b - a + SPECIES) % SPECIES;
+    float lean = ahead == 0 ? 0.55 : ahead == 1 ? 0.50 : ahead == 4 ? -0.35 : -0.05;
+    return lean + 0.7 * (noise1(mod(iTime, 65536.0) / 70.0, float(a * SPECIES + b)) - 0.5);
 }
 // The stone: drifts slowly over the screen, so that the flow parts around it.
 vec2 stone(float t) {
@@ -49,17 +54,18 @@ void mainState(out vec4 s, in vec2 fc) {
         if (i >= GW || r - RP >= GH) { s = vec4(0.0); return; }
         vec2 p = (vec2(i, r - RP) + 0.5) / vec2(GW, GH) * iOutRes.xy;
         float w = 0.0;
-        vec2 vel = vec2(0.0);
+        vec3 tint = vec3(0.0);
         for (int j = 0; j < NP; j += 4) {
             vec4 o = pfetch(j, 0);
             vec2 d = wd(p, o.xy);
             float d2 = dot(d, d);
-            if (d2 > 4.0 * GS2) continue;
-            float k = exp(-d2 / (2.0 * GS2));
+            if (d2 > 6.0 * GS2) continue;
+            float k = 1.0 - d2 / (6.0 * GS2);  // like a gaussian, but it reaches zero
+            k *= k * k;
             w += k;
-            vel += k * o.zw;
+            tint += k * color(kind(j));
         }
-        s = vec4(w * 0.4, vel / max(w, 1e-3), 0.0);
+        s = vec4(tint, w) * 0.4;
         return;
     }
     if (i >= NP) { s = vec4(0.0); return; }
@@ -71,22 +77,24 @@ void mainState(out vec4 s, in vec2 fc) {
 
     vec4 me = pfetch(i, 0);
     vec2 x = me.xy, v = me.zw;
-    float epoch = floor(iTime / 120.0);
     int sa = kind(i);
-    vec2 acc = vec2(0.0);
+    vec2 acc = vec2(0.0), push = vec2(0.0);
+    float crowd = 0.0;
     float likes[SPECIES];  // this particle's row of the rule table
-    for (int k = 0; k < SPECIES; k++) likes[k] = rule(sa, k, epoch);
+    for (int k = 0; k < SPECIES; k++) likes[k] = rule(sa, k);
     for (int j = 0; j < NP; j++) {
         vec2 dj = wd(x, pfetch(j, 0).xy);
         float d2 = dot(dj, dj);
         if (d2 >= RMAX * RMAX || d2 < 1e-6) continue;  // itself, too
         float d = sqrt(d2);
         float rn = d / RMAX;
-        float f = rn < BETA ? rn / BETA - 1.0
-                            : likes[kind(j)] * (1.0 - abs(2.0 * rn - 1.0 - BETA) / (1.0 - BETA));
-        acc += dj / d * f;
+        if (rn < BETA) push += dj / d * (rn / BETA - 1.0);
+        else acc += dj / d * likes[kind(j)] * (1.0 - abs(2.0 * rn - 1.0 - BETA) / (1.0 - BETA));
+        crowd += 1.0 - rn;
     }
-    acc *= 55.0;
+    // Attraction wears off in a crowd and then turns around, so an organism that has grown too
+    // large divides, and they stay many however long it runs.
+    acc = acc * 55.0 * max(1.0 - crowd / 48.0, -0.5) / (1.0 + crowd / 14.0) + push * 130.0;
     // Jitter, and a slow current that differs by depth layer.
     float z = depth(i);
     acc += 30.0 * vec2(sin(iTime * 1.3 + float(i) * 12.9), cos(iTime * 1.1 + float(i) * 7.3));
@@ -118,52 +126,68 @@ void mainState(out vec4 s, in vec2 fc) {
 }
 
 void mainPoint(in int i, in int r, out vec2 p, out vec4 col, out float sz) {
-    vec4 h = pfetch(i, 0);
     float z = depth(i);
-    int sp = kind(i);
-    vec3 c = sp == 0 ? BLUE : sp == 1 ? AQUA : sp == 2 ? YELLOW : sp == 3 ? ORANGE : PURPLE;
-    float speed = length(h.zw) / 120.0;
-    float bright = mix(0.6, 1.0, z) * mix(0.8, 1.0, speed);
+    vec3 c = color(kind(i));
+    // A few are large, most are small.
+    float lot = hash21(vec2(float(i), 8.8)), size = mix(0.6, 1.0, z) * (0.75 + 1.1 * lot * lot * lot * lot);
     // Light themes need ink: the colours are pulled toward the foreground.
-    if (LIGHT) c = mix(c, FG, 0.3);
+    if (LIGHT) c = mix(c, FG, 0.18);
+    float bright = mix(0.45, 0.95, z);
     if (r == KH) {   // halo
         p = past(i, 0);
-        col = vec4(c, 0.2 * bright);
-        sz = 16.0 * mix(0.6, 1.0, z);
+        col = vec4(c, (LIGHT ? 0.22 : 0.16) * bright);
+        sz = 22.0 * size;
         return;
     }
     if (r == 0) {
         p = past(i, 0);
-        col = vec4(mix(c, FG, 0.35), bright);
-        sz = 5.0 * mix(0.6, 1.0, z);
+        col = vec4(mix(c, LIGHT ? BG0H : FG, LIGHT ? 0.0 : 0.25), bright);
+        sz = 8.5 * size;
         return;
     }
+    int row = 2 * r - 1;
     float t = float(r) / float(KH);
-    // past(i, r) and past(i, r - 1), reading the texel they share once.
-    vec2 x0 = pfetch(i, r - 1).xy, x1 = pfetch(i, r).xy, x2 = pfetch(i, min(r + 1, RP - 1)).xy;
+    // past(i, row) and past(i, row - 1), reading the texel they share once.
+    vec2 x0 = pfetch(i, row - 1).xy, x1 = pfetch(i, row).xy, x2 = pfetch(i, min(row + 1, RP - 1)).xy;
     vec2 ahead = x1 + wd(x1, x0) * iBlend;
     p = x2 + wd(x2, x1) * iBlend;
     float hide = step(0.5, abs(p.x - ahead.x) / iOutRes.x + abs(p.y - ahead.y) / iOutRes.y);
     col = vec4(c, 0.5 * bright * (1.0 - t) * (1.0 - t) * (1.0 - hide));
-    sz = mix(3.4, 1.4, t) * mix(0.6, 1.0, z);
+    sz = mix(5.4, 2.0, t) * size;
 }
 
-vec4 cell(ivec2 c) { return texelFetch(iState, ivec2(clamp(c.x, 0, GW - 1), RP + clamp(c.y, 0, GH - 1)), 0); }
-vec4 densityAt(vec2 uv) {
-    vec2 g = uv * vec2(GW, GH) - 0.5, f = fract(g);
+// The light of the organisms around uv, which wraps like the water does. A quadratic spline, so
+// that the coarse grid does not show even when magnified.
+vec4 cell(ivec2 c) { return texelFetch(iState, ivec2(c.x & (GW - 1), RP + (c.y & (GH - 1))), 0); }
+vec4 row(ivec2 c, vec3 w) { return w.x * cell(c - ivec2(1, 0)) + w.y * cell(c) + w.z * cell(c + ivec2(1, 0)); }
+vec4 lightAt(vec2 uv) {
+    vec2 g = uv * vec2(GW, GH), f = fract(g), e = 1.0 - f;
     ivec2 b = ivec2(floor(g));
-    return mix(mix(cell(b), cell(b + ivec2(1, 0)), f.x), mix(cell(b + ivec2(0, 1)), cell(b + ivec2(1, 1)), f.x), f.y);
+    vec2 lo = 0.5 * e * e, hi = 0.5 * f * f, mid = 1.0 - lo - hi;
+    vec3 w = vec3(lo.x, mid.x, hi.x);
+    return lo.y * row(b - ivec2(0, 1), w) + mid.y * row(b, w) + hi.y * row(b + ivec2(0, 1), w);
 }
 
 void mainImage(out vec4 o, in vec2 fc) {
-    vec2 c = centered(fc);
-    vec4 g = densityAt(fc / iResolution.xy);
-    float d = smoothstep(0.6, 2.5, g.x);
-    vec3 col = mix(BG0H, BG1, 0.3 * (1.0 - dot(c, c)));
-    col = mix(col, BG2, 0.25 * d);
-    // The stone: a faint ring of disturbed water.
-    vec2 st = centered(stone(iTime) / iOutRes.xy * iResolution.xy);
-    float dst = length(c - st);
-    col = mix(col, FG, 0.12 * exp(-pow((dst - 0.035) / 0.01, 2.0)));
+    vec2 c = centered(fc), uv = fc / iResolution.xy;
+    vec4 near = lightAt(uv);
+    vec4 far = lightAt((uv - 0.5) * 0.36 + 0.5 + 0.1 * vec2(sin(iTime * 0.011), cos(iTime * 0.013)));
+    vec3 col = mix(BG0H, LIGHT ? BG1 : BG0H * 0.6, smoothstep(0.1, 1.0, length(c - vec2(-0.2, 0.15))));
+    // Each kind of light: its color, and how much there is.
+    vec3 deep = far.rgb / max(far.a, 1e-3), nc = near.rgb / max(near.a, 1e-3);
+    float body = 1.0 - exp(-0.10 * far.a * far.a / (1.0 + 0.5 * far.a));  // no edge, however large they are
+    col = mix(col, deep, (LIGHT ? 0.17 : 0.14) * body);
+    col = mix(col, nc, (LIGHT ? 0.22 : 0.20) * (1.0 - exp(-0.35 * near.a)));
+    // The pebble: round, dark, and lit from the upper left.
+    vec2 d = (c - centered(stone(iTime) / iOutRes.xy * iResolution.xy)) / 0.034;
+    float r2 = dot(d, d);
+    if (r2 < 4.0) {
+        col *= 1.0 - 0.35 * smoothstep(1.8, 0.7, length(d - vec2(0.25, -0.35)));
+        vec3 n = vec3(d, sqrt(max(1.0 - r2, 0.0)));
+        float lit = max(dot(n, vec3(-0.46, 0.62, 0.64)), 0.0);
+        vec3 rock = LIGHT ? mix(BG2 * 0.55, BG1, lit) : mix(BG0H * 0.6, BG2, lit * lit);
+        float aa = 1.0 / (0.034 * iResolution.y);
+        col = mix(col, rock, smoothstep(1.0 + aa, 1.0 - aa, sqrt(r2)));
+    }
     o = vec4(vignette(col, c), 1.0);
 }

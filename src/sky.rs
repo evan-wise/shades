@@ -34,12 +34,22 @@ struct Place {
 }
 
 pub fn now() -> Sky {
-    static PLACE: OnceLock<Place> = OnceLock::new();
     static CLOCK: OnceLock<Option<f64>> = OnceLock::new();
     let unix = CLOCK
         .get_or_init(|| std::env::var("SHADES_CLOCK").ok()?.trim().parse().ok())
         .unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()));
-    at(*PLACE.get_or_init(find_place), unix)
+    at(here(), unix)
+}
+
+/// Latitude and longitude in degrees, north and east positive.
+pub fn place() -> (f64, f64) {
+    let place = here();
+    (place.lat, place.lon)
+}
+
+fn here() -> Place {
+    static PLACE: OnceLock<Place> = OnceLock::new();
+    *PLACE.get_or_init(find_place)
 }
 
 fn at(place: Place, unix: f64) -> Sky {
@@ -81,8 +91,10 @@ fn find_place() -> Place {
         }
     }
     let zone = zone_name();
-    let table = std::fs::read_to_string("/usr/share/zoneinfo/zone1970.tab").unwrap_or_default();
-    zone.and_then(|z| lookup(&table, &z)).unwrap_or_else(|| Place { lat: 40.0, lon: utc_offset_hours() * 15.0 })
+    let read = |file: &str| std::fs::read_to_string(format!("/usr/share/zoneinfo/{file}")).unwrap_or_default();
+    let table = read("zone1970.tab");
+    // The table has no old names, such as US/Central.
+    zone.and_then(|z| lookup(&table, &z).or_else(|| lookup(&table, target(&read("tzdata.zi"), &z)?))).unwrap_or_else(|| Place { lat: 40.0, lon: utc_offset_hours() * 15.0 })
 }
 
 fn parse_pair(value: &str) -> Option<Place> {
@@ -113,6 +125,11 @@ fn lookup(table: &str, zone: &str) -> Option<Place> {
     Some(Place { lat: degrees(&coords[..split], 2)?, lon: degrees(&coords[split..], 3)? })
 }
 
+/// What `zone` is another name for: a line "L TARGET NAME" in tzdata.zi.
+fn target<'a>(data: &'a str, zone: &str) -> Option<&'a str> {
+    data.lines().filter_map(|l| l.strip_prefix("L ")?.split_once(' ')).find(|(_, name)| *name == zone).map(|(to, _)| to)
+}
+
 fn utc_offset_hours() -> f64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
     // SAFETY: localtime_r only writes the struct it is given, which may start zeroed.
@@ -130,6 +147,13 @@ mod tests {
 
     const NORTH: Place = Place { lat: 40.0, lon: 0.0 };
     // 2026-06-21, 2026-12-21 and 2026-03-20, all 00:00 UTC.
+    #[test]
+    fn finds_old_names_of_zones() {
+        let data = "# version 2026c\nZ America/Chicago -5:50:36 - LMT 1883\nL America/Chicago US/Central\n";
+        assert_eq!(target(data, "US/Central"), Some("America/Chicago"));
+        assert_eq!(target(data, "US/Nowhere"), None);
+    }
+
     const JUNE: f64 = 1_782_000_000.0;
     const DECEMBER: f64 = 1_797_811_200.0;
     const MARCH: f64 = 1_773_964_800.0;

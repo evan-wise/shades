@@ -1,5 +1,5 @@
 // Sunlight through a canopy: three depths of translucent leaves in several
-// shapes, densely overlapping. Each leaf has its own noise-cut holes with burnt
+// shapes, growing from slanting twigs and densely overlapping. Each leaf has its own noise-cut holes with burnt
 // rims. The sun stands outside the frame, up and to the left. Leaves in its way
 // glow with the light that passes through them, others show a soft sheen where
 // they face it, and higher branches throw moving dapples of shade. Haze picks out
@@ -12,7 +12,9 @@
 // @fps 30
 
 const int LAYERS = 3;
-const float DENSITY[LAYERS] = float[LAYERS](9.0, 5.0, 2.6);  // leaf cells per screen height
+const float DENSITY[LAYERS] = float[LAYERS](6.6, 4.1, 2.0);  // leaf cells per screen height
+// The way the twigs of each layer run, as (cosine, sine): every layer its own, and none level.
+const vec2 RUN[LAYERS] = vec2[LAYERS](vec2(0.94, 0.34), vec2(0.90, -0.436), vec2(0.956, 0.292));
 const float PARALLAX[LAYERS] = float[LAYERS](0.25, 0.7, 1.4);
 const float BLUR[LAYERS] = float[LAYERS](1.0, 0.4, 0.0);     // far leaves are soft
 const float FOG[LAYERS] = float[LAYERS](0.5, 0.2, 0.0);      // and melt into the light
@@ -69,27 +71,42 @@ float dapple(vec2 p, float depth, float t) {
     return smoothstep(0.24, 0.72, n - 0.04 * depth);
 }
 
-// One leaf in cell `id` of layer k, seen at w (cell units). Returns its color and
+// Height of the twig of row `row` at x, within its row. Cell units.
+float twig(float x, float row) {
+    return 0.5 + 0.12 * sin(x * 1.1 + row * 2.4) + 0.03 * sin(x * 2.9 + row * 5.1);
+}
+
+// One leaf in cell `id` of layer k, seen at w (cell units, turned so that the twigs run along x). Returns its color and
 // coverage.
 vec4 leafCell(vec2 w, vec2 id, int k, float s, vec2 shift, float lean, bool touched, float t) {
-    vec2 h = hash22(id + 17.0 * float(k));
+    // Four hashes in one fetch: blocks of two by two, so that no neighbor shares them.
+    vec4 lot = corners(id * 2.0 + 34.0 * float(k));
+    vec2 h = lot.xy, g = lot.zw;
     float h2 = h.y;
     float kind = floor(fract(h.x * 7.13) * 4.0);
-    float hl = 0.5 * (0.8 + 0.5 * h2);           // half-length in cells: leaves overlap
-    vec2 center = id + 0.5 + (h - 0.5) * 0.3;
-    if (length(w - center) > hl + 0.25) return vec4(0.0);
-    vec2 at = center / s + shift;  // on screen
+    if (g.x < 0.06) return vec4(0.0);            // bare spots on the twig
+    float hl = mix(0.27, 0.41, sqrt(g.y));       // half-length in cells: longer ones would leave the cells searched
+    vec2 run = RUN[k];
+    // It hangs by its foot from the twig, on one side or the other.
+    float foot = id.x + 0.35 + 0.3 * h.x;
+    vec2 root = vec2(foot, id.y + twig(foot, id.y));
+    float side = h2 < 0.5 ? 1.0 : -1.0;
+    float ang = side * mix(0.45, 1.35, fract(h2 * 2.0));
+    vec2 d = w - root - hl * vec2(cos(ang), sin(ang));
+    // No blade is wider than it is long, so past its tips there is only the soft edge.
+    float aa = (1.5 + 12.0 * BLUR[k]) * s / iResolution.y;
+    float reach = hl * 1.12 + min(1.5 * aa, 0.25);  // it swings about its foot, by little
+    if (dot(d, d) > reach * reach) return vec4(0.0);
+    vec2 at = mat2(run.x, run.y, -run.y, run.x) * root / s + shift;  // on screen
     // A breeze passes over in slow gusts, and each leaf flutters a little in it.
     float gust = 0.5 + 0.5 * sin(t * 0.35 - 2.2 * at.x - 1.1 * at.y);
-    float ang = (h2 - 0.5) * 5.0 + 0.10 * sin(t * 0.45 + h2 * 40.0)
-              + 0.035 * gust * sin(t * (1.7 + h2) + h.x * 40.0) + 0.6 * lean;
+    ang += 0.07 * sin(t * 0.45 + h2 * 40.0) + 0.035 * gust * sin(t * (1.7 + h2) + h.x * 40.0) + 0.6 * lean;
     if (touched) ang += rustleAt(at, h.x);
     vec2 cr = vec2(cos(ang), sin(ang));
-    vec2 d = w - center;
-    vec2 q = vec2(cr.x * d.x + cr.y * d.y, -cr.y * d.x + cr.x * d.y) / hl;  // blade frame
+    d = w - root;
+    vec2 q = vec2(cr.x * d.x + cr.y * d.y, -cr.y * d.x + cr.x * d.y) / hl - vec2(1.0, 0.0);  // blade frame
     float sd = max(abs(q.y) - bladeWidth(q.x, kind), abs(q.x) - 1.0) * hl;
-    float aa = (1.5 + 12.0 * BLUR[k]) * s / iResolution.y;
-    if (sd > 2.0 * aa) return vec4(0.0);
+    if (sd >= aa) return vec4(0.0);  // its edge fades out within aa
 
     // Holes: value noise in leaf coordinates, cut at a per-leaf threshold, so
     // every leaf has its own outlines, and some bite the edge.
@@ -98,6 +115,9 @@ vec4 leafCell(vec2 w, vec2 id, int k, float s, vec2 shift, float lean, bool touc
     if (k > 0) n = 0.65 * n + 0.35 * noise(q * 5.1 - off + 7.0);  // second octave on near leaves
     float thr = mix(0.22, 0.34, fract(h.x * 9.3));  // holes are where the noise is below this
     float hole = smoothstep(thr - aa * 3.0, thr + aa * 3.0, n);
+    float shape = 1.0 - smoothstep(-aa, aa, sd);
+    float alpha = shape * hole * (1.0 - 0.1 * FOG[k]) * (LIGHT ? 0.8 : 1.0);
+    if (alpha <= 0.0) return vec4(0.0);
     float burnt = smoothstep(thr - 0.06, thr, n) * (1.0 - hole) + (1.0 - smoothstep(thr, thr + 0.04, n)) * hole;
     float rim = exp(-(n - thr) * 14.0) * step(thr, n);
 
@@ -108,22 +128,21 @@ vec4 leafCell(vec2 w, vec2 id, int k, float s, vec2 shift, float lean, bool touc
     float lateral = 1.0 - smoothstep(0.0, aa + 0.004, abs(abs(c_.y) - 0.95 * tc));
     float veins = max(midrib, 0.7 * lateral);
 
-    float shape = 1.0 - smoothstep(-aa, aa, sd);
-    float alpha = shape * hole * (1.0 - 0.1 * FOG[k]) * (LIGHT ? 0.8 : 1.0);
-    if (alpha <= 0.0) return vec4(0.0);
-
-    // The tissue's own color: bands of the palette, varied from leaf to leaf.
-    vec2 cs = center / s;
-    float phase = dot(cs, vec2(1.6, -1.1)) * 3.0 + 2.0 * noise(cs * 2.0 + t * 0.03) + t * 0.05 + float(k) * 0.6;
-    float band = 0.5 + 0.5 * cos(3.1416 * phase);
-    vec3 base = mix(accent(phase * 0.9 + h2 * 2.0), accent(phase * 1.7 + 1.0), 0.7 * band * band);
+    // The tissue's own color, which it keeps: neighbors on a twig are of an age, from green to
+    // rust, and a few have turned to purple. Each fades from its middle to its edge.
+    vec2 cs = root / s;
+    float age = clamp(1.5 * noise(cs * 2.3 + 20.0 * float(k)) - 0.35 + 0.35 * (h.x - 0.5), 0.0, 1.0);
+    age += 0.14 * (abs(q.y) * 2.0 + 0.5 * q.x);
+    vec3 base = mix(mix(GREEN, AQUA, 0.45 * h.y), YELLOW, smoothstep(0.15, 0.50, age));
+    base = mix(base, ORANGE, smoothstep(0.50, 0.80, age));
+    base = mix(base, mix(RED, PURPLE, 0.5), g.x > 0.86 ? 0.75 : 0.5 * smoothstep(0.85, 1.15, age));
 
     // The blade is a shallow trough: its halves tilt away from the midrib, so one
     // side faces the sun more than the other.
-    vec2 across = vec2(-cr.y, cr.x);
+    vec2 across = vec2(-cr.y * run.x - cr.x * run.y, cr.x * run.x - cr.y * run.y);
     vec3 normal = normalize(vec3(-across * 1.1 * clamp(q.y * 4.0, -1.0, 1.0) + 0.5 * (h - 0.5), 1.0));
     float facing = max(dot(normal, normalize(vec3(TO_SUN, 0.55))), 0.0);
-    float sun = dapple((w / s) + shift, float(LAYERS - 1 - k), t);
+    float sun = dapple(mat2(run.x, run.y, -run.y, run.x) * w / s + shift, float(LAYERS - 1 - k), t);
     float near = exp(-0.9 * length(at - SUN));  // stronger toward the sun
 
     float lift = LIGHT ? 0.5 : 1.0;   // light theme: less glow and a paler canopy
@@ -140,7 +159,13 @@ vec4 leafCell(vec2 w, vec2 id, int k, float s, vec2 shift, float lean, bool touc
     col = mix(col, burntCol * (0.35 + 0.8 * sun), burnt * 0.9 * sharp);
     col += warm * rim * sun * (0.15 + 0.8 * near) * lift * sharp;
     col = mix(col, BG0H * 0.9 + warm * 0.10 * near * lift, FOG[k]);
-    if (LIGHT) col = mix(col, BG0H, 0.15);
+    if (LIGHT) {
+        // On paper a leaf is a wash of its color: clear where the sun comes through, deep in shade.
+        vec3 wash = mix(base * 0.72, mix(base, BG0H, 0.32), sun * (0.45 + 0.55 * facing));
+        wash = mix(wash, base * 0.62, 0.45 * veins);
+        wash = mix(wash, burntCol, 0.75 * burnt * sharp);
+        col = mix(wash, BG0H, 1.15 * FOG[k]);
+    }
     return vec4(col, alpha);
 }
 
@@ -162,6 +187,7 @@ vec3 bokeh(vec2 uv, float t) {
             vec3 h = vec3(hash22(id + 5.0), hash21(id + 11.0));
             vec2 c = id + 0.2 + 0.6 * h.xy;
             float d = length(g - c) / (0.12 + 0.12 * h.z);
+            if (d >= 1.0) continue;
             // Leaves in front of a gap open and close it.
             float open = 0.35 + 0.65 * smoothstep(-0.3, 0.8, sin(t * 0.25 + 6.2831 * h.x));
             // A lens draws its discs a little brighter at the edge.
@@ -171,6 +197,29 @@ vec3 bokeh(vec2 uv, float t) {
         }
     }
     return col;
+}
+
+void layer(int k, vec2 uv, float t, float zoom, vec2 push, bool touched, inout vec3 col, inout float gap) {
+    float s = DENSITY[k] / zoom;
+    vec2 shift = PARALLAX[k] * push;
+    vec2 w = mat2(RUN[k].x, -RUN[k].y, RUN[k].y, RUN[k].x) * (uv - shift) * s;
+    vec2 id0 = floor(w);
+    vec2 near = sign(fract(w) - 0.5);
+    for (int n = 3; n >= 0 && gap > 0.003; n--) {
+        vec2 off = vec2(float(n & 1), float(n >> 1)) * near;
+        vec4 leaf = leafCell(w, id0 + off, k, s, shift, push.x, touched, t);
+        col += gap * leaf.a * leaf.rgb;
+        gap *= 1.0 - leaf.a;
+    }
+    // The twig itself, behind its leaves.
+    if (gap > 0.003 && k > 0) {
+        float aa = (1.5 + 12.0 * BLUR[k]) * s / iResolution.y;
+        float y = w.y - id0.y - twig(w.x, id0.y), thick = (k == 1 ? 0.5 : 1.0) * (0.014 + 0.006 * sin(w.x * 0.7 + id0.y));
+        float wood = gap * smoothstep(aa, -aa, abs(y) - thick);
+        vec3 bark = LIGHT ? mix(mix(ORANGE, FG, 0.65), BG0H, FOG[k]) : mix(ORANGE, BG0H, 0.72) * (0.75 + 0.55 * y / thick);
+        col += wood * bark;
+        gap -= wood;
+    }
 }
 
 void mainImage(out vec4 o, in vec2 fc) {
@@ -186,21 +235,9 @@ void mainImage(out vec4 o, in vec2 fc) {
     // how much of what is farther still shows.
     vec3 col = vec3(0.0);
     float gap = 1.0;
-    for (int k = LAYERS - 1; k >= 0 && gap > 0.003; k--) {
-        float s = DENSITY[k] / zoom;
-        vec2 shift = PARALLAX[k] * (wind + 0.6 * pan);
-        float lean = shift.x / PARALLAX[k];  // swipes lean the leaves
-        vec2 w = (uv - shift) * s;
-        // The leaves of the cell and its three nearest neighbours.
-        vec2 id0 = floor(w);
-        vec2 near = sign(fract(w) - 0.5);
-        for (int n = 3; n >= 0 && gap > 0.003; n--) {
-            vec2 off = vec2(float(n & 1), float(n >> 1)) * near;
-            vec4 leaf = leafCell(w, id0 + off, k, s, shift, lean, touched, t);
-            col += gap * leaf.a * leaf.rgb;
-            gap *= 1.0 - leaf.a;
-        }
-    }
+    layer(2, uv, t, zoom, wind + 0.6 * pan, touched, col, gap);
+    if (gap > 0.003) layer(1, uv, t, zoom, wind + 0.6 * pan, touched, col, gap);
+    if (gap > 0.003) layer(0, uv, t, zoom, wind + 0.6 * pan, touched, col, gap);
     if (gap > 0.003) col += gap * (backdrop(uv) + bokeh(uv, t) * (LIGHT ? 0.3 : 1.0));
 
     // Beams: haze lit where the canopy above lets the sun in. Seen from below they

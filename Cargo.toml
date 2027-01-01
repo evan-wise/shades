@@ -7,7 +7,7 @@ description = "Animated shader wallpaper for wlroots-style Wayland compositors"
 [dependencies]
 khronos-egl = { version = "6", features = ["dynamic"] }
 glow = "0.16"
-nix = { version = "0.29", features = ["signal", "poll", "socket"] }
+nix = { version = "0.29", features = ["signal", "poll", "socket", "fs"] }
 wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
 wayland-client = "0.31"
 wayland-egl = "0.32"

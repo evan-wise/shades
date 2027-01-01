@@ -1,6 +1,8 @@
-// @scale 0.5
+// @scale 0.66
 // Slow domain-warped noise (Inigo Quilez's warping technique) drifting
-// through the Gruvbox accents. A moving cursor gives the fluid a slow stir.
+// through the Gruvbox accents. It is stretched along a slow diagonal current and lit from the
+// upper left like folded silk; ribbons of color run through the dark, and fine lines trace the
+// folds, as on marbled paper. A moving cursor gives the fluid a slow stir.
 // Touch: a tap drops ink that twists the fluid around it, a long press keeps
 // stirring under the finger, dragging pushes the fluid along, a swipe leaves a
 // drift, and a pinch swirls the whole plane.
@@ -37,22 +39,49 @@ void mainImage(out vec4 o, in vec2 fc) {
 
     // The fluid moves with the finger's drag, and with a swipe's drift as it dies down.
     vec2 push = iPan / iResolution.y + iGesture.xy / iResolution.y * 0.15;
-    vec2 p = (stirred - push) * 2.2;
+    vec2 p = stirred - push;
+    // Long features down the current, short ones across it; it bends a little over the screen.
+    p = mat2(0.86, 0.51, -0.51, 0.86) * p;  // columns: the current runs down to the right
+    p.y += 0.07 * sin(p.x * 2.6 + t);
+    p *= vec2(1.15, 2.7);
 
-    vec2 q = vec2(fbm(p + t), fbm(p + vec2(5.2, 1.3) - t));
-    vec2 r = vec2(fbm(p + 3.0 * q + vec2(1.7, 9.2) + t * 1.5),
-                  fbm(p + 3.0 * q + vec2(8.3, 2.8) - t));
-    float f = fbm(p + 3.0 * r);
+    vec2 q = vec2(fbm(p + vec2(-t, 0.3 * t)), fbm(p + vec2(5.2 - t, 1.3)));
+    vec2 w = p + vec2(2.0, 2.6) * q;
+    vec2 r = vec2(fbm(w + vec2(1.7, 9.2 + t)), fbm(w + vec2(8.3 - t, 2.8)));
+    vec2 at = p + 2.6 * r;
+    float f = fbm(at);
 
-    // Deeper troughs and a steeper ramp give the swirl depth; purple is a
-    // faint accent rather than a wash over everything.
-    vec3 col = BG0H;
-    col = mix(col, BLUE,   smoothstep(0.34, 0.74, f) * 0.80);
-    col = mix(col, PURPLE, smoothstep(0.45, 0.95, length(q)) * 0.22);
-    col = mix(col, ORANGE, smoothstep(0.55, 0.85, r.x) * 0.42);
-    // Thin bright seams where the flow folds over itself.
-    float seam = exp(-pow((f - 0.74) * 14.0, 2.0));
-    col = mix(col, FG, seam * (LIGHT ? 0.0 : 0.10));
+    // f as the height of a cloth, lit from the side: compared with f a little toward the light.
+    // The step follows the warp, but the difference is each pixel's own, since derivatives are
+    // the same over 2x2 pixels and would show as steps along the folds.
+    vec2 ahead = (dFdx(at) * 0.55 - dFdy(at) * 0.83) * iResolution.y * 0.004;
+    ahead *= 0.16 / (0.16 + length(ahead));
+    float lit = (fbm(at + ahead) - f) * 60.0;
+    lit = lit / (1.0 + abs(lit));
+    float level = f * 22.0, wide = fwidth(level);
+    float sheen = pow(max(0.5 + 0.5 * lit, 0.0), 3.0);
+
+    // Two kinds of ribbon, each a band of its own field, so that they cross and part; what is
+    // left between them stays dark and quiet.
+    float cool = smoothstep(0.42, 0.66, f), warm = smoothstep(0.50, 0.68, r.x) * smoothstep(0.34, 0.52, f);
+    float rose = smoothstep(0.52, 0.72, q.y) * (1.0 - warm);
+    vec3 dye = mix(BLUE, AQUA, smoothstep(0.35, 0.65, r.y));
+    dye = mix(dye, PURPLE, 0.75 * rose);
+    dye = mix(dye, mix(ORANGE, YELLOW, smoothstep(0.50, 0.68, f)), warm);
+    float body = max(cool, warm);
+    vec3 col;
+    if (LIGHT) {
+        col = mix(BG0H, dye, 0.10 + 0.62 * body);
+        col *= 1.0 + 0.13 * lit;
+        col = mix(col, BG0H, 0.35 * sheen * body);
+    } else {
+        col = mix(BG0H * 0.75, dye * 0.52, 0.06 + 0.94 * body);
+        col *= 1.0 + 0.55 * lit;
+        col += dye * 0.20 * sheen * (0.25 + 0.75 * body);
+    }
+    // Marbler's lines: levels of f, fine and even however steep it is, drowned where they crowd.
+    float line = smoothstep(1.3, 0.4, abs(fract(level) - 0.5) / max(wide, 1e-4)) * smoothstep(0.28, 0.10, wide);
+    col = mix(col, LIGHT ? mix(dye, FG, 0.5) : mix(dye, FG, 0.35) * 0.55, (LIGHT ? 0.24 : 0.38) * line * (0.1 + 0.9 * body));
     col = mix(col, ORANGE, min(ink, 1.0) * 0.6);
     o = vec4(vignette(col, uv), 1.0);
 }

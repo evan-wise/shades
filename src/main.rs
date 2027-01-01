@@ -27,6 +27,7 @@
 
 mod bench;
 mod blackhole;
+mod check;
 mod control;
 mod directives;
 mod gfx;
@@ -88,6 +89,8 @@ struct Args {
     yield_video: f64,
     /// Color temperature after dark in kelvin; 0 leaves the screen alone.
     night: f64,
+    /// `--check`: say whether the one shader given is fit to show, and exit.
+    check: bool,
     /// `--bench`: time each shader offscreen and exit.
     bench: bool,
     bench_size: (i32, i32),
@@ -108,6 +111,7 @@ const USAGE: &str = "usage: shades (--shader FILE)... | --shader-dir DIR  [optio
       --yield-gpu PCT   pause while others use this much of the GPU (default 60, 0: never)
       --yield-video PCT the same for the video decoder (default 12, 0: never)
       --night KELVIN    warmth of the screen after dark (default 4000, 0: off)
+      --check           test one shader offscreen (compiles, moves, is cheap enough) and exit
       --bench           time each shader offscreen (GPU ms, % of frame budget) and exit
       --bench-size WxH  bench render size (default 1920x1080)
       --bench-frames N  measured frames per shader (default 300)
@@ -127,6 +131,7 @@ fn parse_args() -> Result<Args> {
         yield_gpu: 60.0,
         yield_video: 12.0,
         night: 4000.0,
+        check: false,
         bench: false,
         bench_size: (1920, 1080),
         bench_frames: 300,
@@ -157,6 +162,7 @@ fn parse_args() -> Result<Args> {
             "--yield-gpu" => a.yield_gpu = number()?,
             "--yield-video" => a.yield_video = number()?,
             "--night" => a.night = number()?,
+            "--check" => a.check = true,
             "--bench" => a.bench = true,
             "--bench-size" => a.bench_size = bench::parse_size(&value()?).ok_or(format!("bad {flag}"))?,
             "--bench-frames" => a.bench_frames = number()? as usize,
@@ -221,6 +227,8 @@ const RUSH: f64 = 0.4;
 /// pausing or throttling never skips ahead.
 struct Cycle {
     count: usize,
+    /// Seconds between fades asked for; 0 never moves on by itself.
+    every: f64,
     /// Infinite when there is nothing to cycle through.
     interval: f64,
     fade: f64,
@@ -244,10 +252,10 @@ struct Cycle {
 impl Cycle {
     /// Shuffles if given a (nonzero) random seed.
     fn new(count: usize, cycle: f64, fade: f64, seed: Option<u64>) -> Self {
-        // Each shader must be fully visible for at least as long as it fades.
-        let interval = if cycle > 0.0 && count > 1 { cycle.max(fade * 2.0) } else { f64::INFINITY };
+        let interval = Self::interval(count, cycle, fade);
         let mut c = Cycle {
             count,
+            every: cycle,
             interval,
             fade,
             rng: seed,
@@ -265,6 +273,22 @@ impl Cycle {
         }
         c.next = c.pick(c.current);
         c
+    }
+
+    fn interval(count: usize, every: f64, fade: f64) -> f64 {
+        // Each shader must be fully visible for at least as long as it fades.
+        if every > 0.0 && count > 1 { every.max(fade * 2.0) } else { f64::INFINITY }
+    }
+
+    /// Takes in a shader added at the end. Cycling starts with the second one.
+    fn grow(&mut self, count: usize, t: f64) {
+        self.count = count;
+        let interval = Self::interval(count, self.every, self.fade);
+        if interval != self.interval {
+            self.interval = interval;
+            self.next = self.pick(self.current);
+            self.hold(self.held, t);
+        }
     }
 
     /// The shader to show after `from`; never the same one again unless it is
@@ -590,6 +614,7 @@ impl App {
         &mut self,
         request: Option<Request>,
         animate: bool,
+        power: &mut Power,
         qh: &QueueHandle<App>,
     ) -> Result<String> {
         let t = self.shader_time;
@@ -604,16 +629,44 @@ impl App {
                 self.remember_held();
                 self.redraw_if_stopped(animate, qh)?;
             }
-            Some(Request::Hold(held)) => {
-                self.cycle.hold(held.unwrap_or(!self.cycle.held), t);
+            Some(Request::Load(path)) => {
+                let index = match self.gfx.load(path) {
+                    Ok(index) => index,
+                    Err(e) => return Ok(format!("error {e}\n")),
+                };
+                self.names = self.gfx.names().to_vec();
+                self.cycle.grow(self.names.len(), t);
+                if self.cycle.showing(t) == index {
+                    self.redraw_if_stopped(animate, qh)?;
+                }
+            }
+            Some(Request::Pause(switch)) => power.set_paused(switch.apply(power.paused())),
+            Some(Request::Hold(switch)) => {
+                self.cycle.hold(switch.apply(self.cycle.held), t);
                 self.remember_held();
             }
-            Some(Request::Night) => self.night.toggle(),
+            Some(Request::Night(_) | Request::Red(_)) if !self.night.available() => {
+                return Ok("error the screen's colors can't be changed here\n".into());
+            }
+            Some(Request::Night(switch)) => {
+                self.night.off = !switch.apply(!self.night.off);
+                self.night.wake();
+            }
+            Some(Request::Red(switch)) => {
+                self.night.red = switch.apply(self.night.red);
+                self.night.wake();
+            }
         }
+        let (lat, lon) = sky::place();
         let mut reply = format!(
-            "held {}\nnight {}\ncycle {}\ncurrent {}\n",
+            "held {}\ncolors {}\nnight {}\nred {}\npaused {}\nplace {:.2} {:.2}\ncycle {}\ncurrent {}\n",
             u8::from(self.cycle.held),
+            u8::from(self.night.available()),
             u8::from(!self.night.off),
+            u8::from(self.night.red),
+            u8::from(power.paused()),
+            lat,
+            lon,
             if self.cycle.interval.is_finite() { self.cycle.interval } else { 0.0 },
             self.names[self.cycle.showing(t)],
         );
@@ -953,13 +1006,14 @@ fn run(args: &Args) -> Result<()> {
         while let Some(client) = control.accept() {
             let mut result = Ok(());
             control::serve(client, |request| {
-                app.request(request, animate, &qh).unwrap_or_else(|e| {
+                app.request(request, animate, &mut power, &qh).unwrap_or_else(|e| {
                     let reply = format!("error {e}\n");
                     result = Err(e);
                     reply
                 })
             });
             tolerate(result, &mut app.gfx)?;
+            awake = animating(&power);
         }
     }
 }
@@ -981,7 +1035,7 @@ fn main() {
         eprintln!("shades: {e}\n{USAGE}");
         std::process::exit(2);
     });
-    let result = if args.bench { bench::run(&args) } else { run(&args) };
+    let result = if args.check { check::run(&args) } else if args.bench { bench::run(&args) } else { run(&args) };
     if let Err(e) = result {
         eprintln!("shades: {e}");
         std::process::exit(1);
@@ -1128,6 +1182,18 @@ mod tests {
         c.hold(true, 20.0);
         c.select(1, 20.0, true);
         assert_eq!(c.scene(900.0).current.0, 1);
+    }
+
+    #[test]
+    fn a_second_shader_starts_the_cycle() {
+        let mut c = Cycle::new(1, 10.0, 2.0, None);
+        c.grow(2, 100.0);
+        assert!(c.scene(109.0).incoming.is_none());
+        assert_eq!(c.scene(111.0).incoming.unwrap().0, 1);
+        // Another one leaves the running interval alone.
+        c.grow(3, 113.0);
+        assert!(c.scene(119.0).incoming.is_none());
+        assert_eq!(c.scene(121.0).incoming.unwrap().0, 2);
     }
 
     #[test]

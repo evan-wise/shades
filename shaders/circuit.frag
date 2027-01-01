@@ -10,7 +10,8 @@
 // press rips up a patch, which routes itself afresh. The cursor lights the
 // copper under it.
 //
-// A cell is vec4(kind + 8 * net + 64 * (a chip is in reach), parent + 16 * heading + 128 * tries + 1024 *
+// A cell is vec4(kind + 8 * net + 64 * (a chip is in reach) + 128 * (copper is here,
+// above, to the right or between), parent + 16 * heading + 128 * tries + 1024 *
 // board, age in ticks, signal). parent is the direction of the cell that this
 // one grew from (8: none). signal is 1 on the tick a cell fires, then decays.
 
@@ -32,12 +33,17 @@ ivec2 gridSize() { return textureSize(iState, 0); }
 
 Cell unpack(vec4 t) {
     int r = int(t.r), g = int(t.g);
-    return Cell(r % 8, (r / 8) % 8, g % 16, (g / 16) % 8, (g / 128) % 8, g / 1024, t.b, t.a);
+    return Cell(r & 7, (r >> 3) & 7, g & 15, (g >> 4) & 7, (g >> 7) & 7, g >> 10, t.b, t.a);
+}
+
+// p, which is at most one grid outside, brought back in: the board wraps around.
+// Integer division is slow on a GPU, so this does without.
+ivec2 wrap(ivec2 p, ivec2 n) {
+    return p + n * (ivec2(lessThan(p, ivec2(0))) - ivec2(greaterThanEqual(p, n)));
 }
 
 Cell cellAt(ivec2 p) {
-    ivec2 n = gridSize();
-    return unpack(texelFetch(iState, (p + n) % n, 0));
+    return unpack(texelFetch(iState, wrap(p, gridSize()), 0));
 }
 
 vec4 pack(Cell c) {
@@ -151,7 +157,7 @@ Cell grown(ivec2 q, Cell c) {
     return c;
 }
 
-// The cell's next value, without the flag.
+// The cell's next value, without the flags.
 void stepCell(out vec4 s, in vec2 fc) {
     ivec2 p = ivec2(fc);
     ivec2 n = gridSize();
@@ -227,6 +233,24 @@ void stepCell(out vec4 s, in vec2 fc) {
     s = pack(c);
 }
 
+// Whether copper may lie in the square of four cells up and right from p after this
+// step: where there is some already, or something beside it may yet grow. Anywhere,
+// while a board is being laid or a press is ripping one up.
+bool copperNear(ivec2 p) {
+    if (iStep == 0 || mod(iTime, PERIOD) < SWEEP + 0.5) return true;
+    for (int i = 0; i < 8; i++) if (iClick[i].w > 0.5 && iClick[i].z < 0.2) return true;
+    for (int j = -1; j <= 2; j++) {
+        for (int i = -1; i <= 2; i++) {
+            Cell c = cellAt(p + ivec2(i, j));
+            if (!copper(c.kind)) continue;
+            bool inside = min(i, j) >= 0 && max(i, j) <= 1;
+            bool growing = c.kind == TIP || (c.kind == PIN && c.age > -2.0) || (c.kind == TRACE && c.age < 10.0);
+            if (inside || growing) return true;
+        }
+    }
+    return false;
+}
+
 void mainState(out vec4 s, in vec2 fc) {
     stepCell(s, fc);
     // Tell the image pass which pixels have a chip to draw on or near them, so
@@ -235,6 +259,8 @@ void mainState(out vec4 s, in vec2 fc) {
     ivec4 chip = chipOf(p / BLOCK, int(s.g) / 1024);
     ivec2 q = p - chip.xy;
     if (chip.z > 0 && all(greaterThanEqual(q, ivec2(-5))) && all(lessThan(q, chip.zw + 5))) s.r += 64.0;
+    // And which have copper to draw.
+    if (copperNear(p)) s.r += 128.0;
 }
 
 float segment(vec2 p, vec2 a, vec2 b) {
@@ -273,23 +299,25 @@ void mainImage(out vec4 o, in vec2 fc) {
     float best = 9.0, lit = 0.0, pad = 9.0, hole = 9.0;
     int net = 0;
     ivec2 low = ivec2(floor(grid - 0.5));
-    for (int j = 0; j <= 1; j++) {
+    vec4 mine = texelFetch(iState, wrap(low, n), 0);  // a chip never comes near its block's edge
+    bool wired = (int(mine.r) & 128) != 0;
+    for (int j = 0; wired && j <= 1; j++) {
         for (int i = 0; i <= 1; i++) {
             ivec2 p = low + ivec2(i, j);
-            vec4 texel = texelFetch(iState, (p + n) % n, 0);
-            if (!copper(int(texel.r) % 8)) continue;
+            vec4 texel = texelFetch(iState, wrap(p, n), 0);
+            if (!copper(int(texel.r) & 7)) continue;
             Cell c = unpack(texel);
             vec2 at = vec2(p) + 0.5;
             // The signal as it stands between this tick and the next.
             float glow = c.signal * mix(1.0, FADE, iBlend);
             if (c.parent < 8) {
-                float from = texelFetch(iState, (p + DIR[c.parent] + n) % n, 0).a;
                 vec2 back = vec2(DIR[c.parent]);
                 // The newest length is still being drawn out from its parent.
                 float drawn = (c.kind == TIP || c.kind == TRACE) ? clamp((c.age + iBlend) / 2.0, 0.0, 1.0) : 1.0;
                 vec2 start = at + back, end = at + back * (1.0 - drawn);
                 float d = segment(grid, start, end);
-                if (d < best) {
+                if (d < min(best, 0.5 + aa)) {  // near enough to color the pixel
+                    float from = texelFetch(iState, wrap(p + DIR[c.parent], n), 0).a;
                     best = d;
                     net = c.net;
                     lit = wave(c.signal, from, clamp(dot(grid - at, back) / dot(back, back), 0.0, 1.0));
@@ -327,9 +355,8 @@ void mainImage(out vec4 o, in vec2 fc) {
 
     // Chips: package, pins' notch and a mark, drawn from the same numbers the
     // board was laid with.
-    vec4 mine = texelFetch(iState, here % n, 0);
     ivec2 block = here / BLOCK;
-    ivec4 chip = int(mine.r) >= 64 ? chipOf(block, int(mine.g) / 1024) : ivec4(0);
+    ivec4 chip = (int(mine.r) & 64) != 0 ? chipOf(block, int(mine.g) >> 10) : ivec4(0);
     vec2 mid = vec2(chip.xy) + vec2(chip.zw) * 0.5;
     // Past 3.5 cells a chip's shadow is under half a step of color.
     if (chip.z > 0 && all(lessThan(abs(grid - mid), vec2(chip.zw) * 0.5 + 3.5))) {

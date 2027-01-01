@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use glow::HasContext;
@@ -91,10 +91,23 @@ uniform sampler2D iState;  // previous simulation state
 uniform int iStep;         // 0 on a state's first pass
 uniform float iBlend;      // where this frame is between the last two ticks, 0..1
 uniform int iPN;           // point count
+uniform sampler2D iNoise;  // hash21 at the corners of each lattice cell
 out vec4 shades_out;
 {lut}",
     )
 }
+
+/// Fills the noise table: each texel holds hash21 at a lattice point and at its
+/// neighbours to the right, above and diagonally, so that noise() takes one
+/// fetch instead of four hashes.
+const NOISE_MAIN: &str = "
+void main() {
+    vec2 p = floor(gl_FragCoord.xy);
+    shades_out = vec4(hash21(p), hash21(p + vec2(1, 0)), hash21(p + vec2(0, 1)), hash21(p + 1.0));
+}
+";
+/// The hashes repeat after this many cells, and so does the table.
+const NOISE_SIDE: i32 = 1024;
 
 const IMAGE_MAIN: &str = "
 void main() {
@@ -133,6 +146,25 @@ void main() {
     shades_out = vec4(vCol.rgb, vCol.a * d * iFade);
 }
 ";
+
+/// Largest shader file `Gfx::load` takes. The shipped ones are under 20 kB.
+const SOURCE_MAX: u64 = 1 << 18;
+
+/// Reads a shader without ever waiting or running out of memory: a pipe would
+/// block the wallpaper, and a device may have no end.
+fn read_source(path: &Path) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Read};
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits()).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut src = String::new();
+    if file.take(SOURCE_MAX + 1).read_to_string(&mut src)? as u64 > SOURCE_MAX {
+        return Err(Error::new(ErrorKind::InvalidInput, "too large"));
+    }
+    Ok(src)
+}
 
 /// Where a program keeps its uniforms.
 #[derive(Clone, Copy)]
@@ -198,6 +230,8 @@ pub struct Program {
     pub dir: Directives,
     /// Reads the light-path table.
     geodesics: bool,
+    /// Uses noise().
+    noise: bool,
     /// Responds to the cursor.
     pub pointer: bool,
 }
@@ -347,6 +381,7 @@ pub struct Gfx {
     half_float: bool,
     full_float: bool,
     table_loaded: bool,
+    noise_loaded: bool,
     upscale: glow::Program,
     upscale_size: Option<glow::UniformLocation>,
     /// One per size in use (outputs of different sizes can need different ones).
@@ -561,6 +596,7 @@ impl Gfx {
             half_float,
             full_float,
             table_loaded: false,
+            noise_loaded: false,
             upscale,
             upscale_size,
             scratch: Vec::new(),
@@ -627,11 +663,8 @@ impl Gfx {
         }
         match unsafe { self.build(&self.sources[idx]) } {
             Ok(p) => {
-                if p.geodesics && !self.table_loaded {
-                    match unsafe { upload_table(&self.gl) } {
-                        Ok(()) => self.table_loaded = true,
-                        Err(e) => eprintln!("shades: light-path table: {e}"),
-                    }
+                if let Err(e) = self.prepare(&p) {
+                    eprintln!("shades: {e}");
                 }
                 self.slots[idx] = Slot::Ready(Box::new(p));
             }
@@ -640,6 +673,44 @@ impl Gfx {
                 self.slots[idx] = Slot::Failed;
             }
         }
+    }
+
+    /// Makes the tables that `program` reads, unless they are there already.
+    fn prepare(&mut self, program: &Program) -> Result<()> {
+        if program.geodesics && !self.table_loaded {
+            unsafe { upload_table(&self.gl) }.map_err(|e| format!("light-path table: {e}"))?;
+            self.table_loaded = true;
+        }
+        if program.noise && !self.noise_loaded {
+            unsafe { self.bake_noise() }.map_err(|e| format!("noise table: {e}"))?;
+            self.noise_loaded = true;
+        }
+        Ok(())
+    }
+
+    /// Adds the shader at `path`, or replaces the one of its name, and returns
+    /// its index. One that can't be used changes nothing.
+    pub fn load(&mut self, path: &Path) -> Result<usize> {
+        let name = path.file_stem().ok_or("no file name")?.to_string_lossy().into_owned();
+        let src = read_source(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let program = unsafe { self.build(&src) }?;
+        self.prepare(&program)?;
+        let slot = Slot::Ready(Box::new(program));
+        let Some(idx) = self.names.iter().position(|n| *n == name) else {
+            self.names.push(name);
+            self.sources.push(src);
+            self.slots.push(slot);
+            return Ok(self.slots.len() - 1);
+        };
+        // Its simulation belonged to the old source.
+        self.forget(|&(_, shader)| shader != idx);
+        self.sources[idx] = src;
+        if let Slot::Ready(old) = std::mem::replace(&mut self.slots[idx], slot) {
+            for pass in [Some(old.image), old.state, old.points].into_iter().flatten() {
+                unsafe { self.gl.delete_program(pass.program) };
+            }
+        }
+        Ok(idx)
     }
 
     /// Compiles one shader that hasn't been tried; false once all have.
@@ -874,6 +945,15 @@ impl Gfx {
         Ok(t)
     }
 
+    /// A target of `size` for the caller to draw into and `discard`.
+    pub fn canvas(&self, size: (i32, i32)) -> Result<Target> {
+        unsafe { target(&self.gl, size, glow::RGBA8, glow::UNSIGNED_BYTE, glow::LINEAR, glow::CLAMP_TO_EDGE) }
+    }
+
+    pub fn discard(&self, target: Target) {
+        unsafe { free_target(&self.gl, target) };
+    }
+
     /// Draws one part of shader `idx` into the bound target, at its render size,
     /// for `--bench`. The simulation is only read.
     pub fn draw_part(&self, idx: usize, part: Part, view: View, time: f32, inputs: &Inputs) {
@@ -997,6 +1077,27 @@ impl Gfx {
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
     }
 
+    /// Draws the noise table, with the shaders' own hash, and leaves it on unit 4.
+    unsafe fn bake_noise(&self) -> Result<()> {
+        let gl = &self.gl;
+        let head = header();
+        let program = link(gl, &[VERTEX_SRC], &[&head, &self.palette, COMMON_SRC, NOISE_MAIN])?;
+        let (internal, ty) =
+            if self.half_float { (glow::RGBA16F, glow::HALF_FLOAT) } else { (glow::RGBA8, glow::UNSIGNED_BYTE) };
+        gl.active_texture(glow::TEXTURE4);
+        let table = target(gl, (NOISE_SIDE, NOISE_SIDE), internal, ty, glow::NEAREST, glow::REPEAT)?;
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(table.fbo));
+        gl.viewport(0, 0, NOISE_SIDE, NOISE_SIDE);
+        gl.disable(glow::BLEND);
+        gl.use_program(Some(program));
+        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        gl.delete_framebuffer(table.fbo);
+        gl.delete_program(program);
+        gl.active_texture(glow::TEXTURE0);
+        Ok(())
+    }
+
     /// Compiles one shader source with its passes.
     unsafe fn build(&self, src: &str) -> Result<Program> {
         let dir = directives::parse(src)?;
@@ -1029,17 +1130,21 @@ impl Gfx {
         };
         let gl = &self.gl;
         let geodesics = gl.get_uniform_location(image.program, "iGeodesics").is_some();
+        let noise = [Some(image), state, points]
+            .into_iter()
+            .flatten()
+            .any(|pass| gl.get_uniform_location(pass.program, "iNoise").is_some());
         let at = image.at;
         let pointer = [at.mouse, at.look, at.hover, at.wake].iter().any(Option::is_some);
-        Ok(Program { image, state, points, dir, geodesics, pointer })
+        Ok(Program { image, state, points, dir, geodesics, noise, pointer })
     }
 
     unsafe fn link_pass(&self, vs: &[&str], fs: &[&str]) -> Result<Pass> {
         let gl = &self.gl;
         let program = link(gl, vs, fs)?;
-        // Samplers keep these units: 1 for the simulation state, 2 and 3 for the light paths.
+        // Samplers keep these units: 1 for the simulation state, 2 and 3 for the light paths, 4 for the noise.
         gl.use_program(Some(program));
-        for (name, unit) in [("iState", 1), ("iGeoAux", 2), ("iGeodesics", 3)] {
+        for (name, unit) in [("iState", 1), ("iGeoAux", 2), ("iGeodesics", 3), ("iNoise", 4)] {
             if let Some(loc) = gl.get_uniform_location(program, name) {
                 gl.uniform_1_i32(Some(&loc), unit);
             }
@@ -1051,6 +1156,19 @@ impl Gfx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_only_regular_files_of_a_sane_size() {
+        let dir = std::env::temp_dir().join(format!("shades-source-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (good, big, pipe) = (dir.join("good"), dir.join("big"), dir.join("pipe"));
+        std::fs::write(&good, "x").unwrap();
+        std::fs::write(&big, vec![b'x'; SOURCE_MAX as usize + 1]).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let ok = [good.as_path(), &big, &pipe, &dir, Path::new("/dev/zero")].map(|p| read_source(p).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(ok, [true, false, false, false, false]);
+    }
     use std::path::Path;
 
     /// Renders every shader in `SHADES_RENDER` (default: shaders/) offscreen at

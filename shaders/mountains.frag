@@ -32,10 +32,9 @@ float ridge(float x, float seed) {
 vec2 noiseSlope(vec2 p) {
     vec2 i = floor(p), f = fract(p);
     vec2 u = f * f * (3.0 - 2.0 * f);
-    float a = hash21(i), b = hash21(i + vec2(1, 0));
-    float c = hash21(i + vec2(0, 1)), d = hash21(i + vec2(1, 1));
-    return vec2(mix(mix(a, b, u.x), mix(c, d, u.x), u.y),
-                6.0 * f.x * (1.0 - f.x) * mix(b - a, d - c, u.y));
+    vec4 c = corners(i);
+    c.xy = mix(c.xy, c.zw, u.y);
+    return vec2(mix(c.x, c.y, u.x), 6.0 * f.x * (1.0 - f.x) * (c.y - c.x));
 }
 
 // Spurs and gullies: x is their height (1 on a sharp spur, 0 in a gully), y its

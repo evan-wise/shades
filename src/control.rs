@@ -5,7 +5,10 @@
 //!     status                    what is showing, and every shader
 //!     show NAME                 switch to a shader
 //!     hold on|off|toggle        stay on the current shader, or resume cycling
-//!     night toggle              night colors off, or back on
+//!     load PATH                 add a shader file, or replace the one of its name
+//!     pause on|off|toggle       stop the animation, or resume it
+//!     night on|off|toggle       warmer colors after dark
+//!     red on|off|toggle         a red screen, which keeps eyes adapted to the dark
 //!
 //! The reply is the status after the request, or a line starting with `error`.
 
@@ -17,13 +20,45 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Longest request: a verb and a path (PATH_MAX).
+const REQUEST_MAX: u64 = 4096 + 16;
+
 #[derive(Debug, PartialEq)]
 pub enum Request<'a> {
     Status,
     Show(&'a str),
-    /// None toggles.
-    Hold(Option<bool>),
-    Night,
+    Load(&'a Path),
+    Hold(Switch),
+    Pause(Switch),
+    Night(Switch),
+    Red(Switch),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Switch {
+    On,
+    Off,
+    Toggle,
+}
+
+impl Switch {
+    fn parse(word: &str) -> Option<Self> {
+        match word {
+            "on" => Some(Switch::On),
+            "off" => Some(Switch::Off),
+            "toggle" => Some(Switch::Toggle),
+            _ => None,
+        }
+    }
+
+    /// The new state of something that is `on` now.
+    pub fn apply(self, on: bool) -> bool {
+        match self {
+            Switch::On => true,
+            Switch::Off => false,
+            Switch::Toggle => !on,
+        }
+    }
 }
 
 pub fn parse(line: &str) -> Option<Request<'_>> {
@@ -32,10 +67,12 @@ pub fn parse(line: &str) -> Option<Request<'_>> {
     match (verb, rest) {
         ("status", "") => Some(Request::Status),
         ("show", name) if !name.is_empty() => Some(Request::Show(name)),
-        ("hold", "on") => Some(Request::Hold(Some(true))),
-        ("hold", "off") => Some(Request::Hold(Some(false))),
-        ("hold", "toggle") => Some(Request::Hold(None)),
-        ("night", "toggle") => Some(Request::Night),
+        // The daemon's working directory means nothing to its clients.
+        ("load", path) if path.starts_with('/') => Some(Request::Load(Path::new(path))),
+        ("hold", word) => Switch::parse(word).map(Request::Hold),
+        ("pause", word) => Switch::parse(word).map(Request::Pause),
+        ("night", word) => Switch::parse(word).map(Request::Night),
+        ("red", word) => Switch::parse(word).map(Request::Red),
         _ => None,
     }
 }
@@ -93,7 +130,7 @@ pub fn serve(stream: UnixStream, answer: impl FnOnce(Option<Request>) -> String)
         return;
     }
     let mut line = String::new();
-    if BufReader::new((&stream).take(512)).read_line(&mut line).is_ok() {
+    if BufReader::new((&stream).take(REQUEST_MAX)).read_line(&mut line).is_ok() {
         let _ = (&stream).write_all(answer(parse(&line)).as_bytes());
     }
 }
@@ -106,7 +143,13 @@ mod tests {
     fn parses_requests() {
         assert_eq!(parse("status\n"), Some(Request::Status));
         assert_eq!(parse("show stars"), Some(Request::Show("stars")));
-        assert_eq!(parse("hold toggle"), Some(Request::Hold(None)));
+        assert_eq!(parse("hold toggle"), Some(Request::Hold(Switch::Toggle)));
+        assert_eq!(parse("night off"), Some(Request::Night(Switch::Off)));
+        assert_eq!(parse("red on"), Some(Request::Red(Switch::On)));
+        assert_eq!(parse("pause toggle"), Some(Request::Pause(Switch::Toggle)));
+        assert_eq!(parse("load /a b/c.frag"), Some(Request::Load(Path::new("/a b/c.frag"))));
+        assert_eq!(parse("load c.frag"), None);
+        assert_eq!(parse("night"), None);
         assert_eq!(parse("show"), None);
         assert_eq!(parse("hold maybe"), None);
     }
@@ -140,6 +183,6 @@ mod tests {
         serve(server, |r| format!("{r:?}"));
         let mut reply = String::new();
         client.read_to_string(&mut reply).unwrap();
-        assert_eq!(reply, "Some(Hold(Some(true)))");
+        assert_eq!(reply, "Some(Hold(On))");
     }
 }

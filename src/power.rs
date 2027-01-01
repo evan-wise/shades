@@ -53,6 +53,10 @@ impl Power {
         self.paused = !self.paused;
     }
 
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
     pub fn paused(&self) -> bool {
         self.paused
     }

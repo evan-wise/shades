@@ -43,9 +43,11 @@ float auxAt(float s, int n, int row) {
 float ringNoise(vec2 p, float period) {
     vec2 i = floor(p), f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
-    float a = mod(i.x, period), b = mod(i.x + 1.0, period);
-    return mix(mix(hash21(vec2(a, i.y)), hash21(vec2(b, i.y)), f.x),
-               mix(hash21(vec2(a, i.y + 1.0)), hash21(vec2(b, i.y + 1.0)), f.x), f.y);
+    float a = mod(i.x, period);
+    vec4 c = corners(vec2(a, i.y));
+    if (a > period - 1.5) c.yw = corners(vec2(0.0, i.y)).xz;  // the last cell meets the first
+    c.xy = mix(c.xy, c.zw, f.y);
+    return mix(c.x, c.y, f.x);
 }
 
 // Clumps carried around by Keplerian shear. Shear winds any pattern up without

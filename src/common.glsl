@@ -2,12 +2,14 @@
 // BG2, FG, the accents and LIGHT): noise and color helpers.
 
 // Smooth, looping ramp through the accent colors. t is any float; every 1.0
-// moves to the next accent.
+// moves to the next accent. Comparisons, since indexing an array by a value that
+// differs between pixels reads memory, which is many times slower.
 vec3 accent(float t) {
-    const vec3 c[6] = vec3[6](BLUE, AQUA, GREEN, YELLOW, ORANGE, PURPLE);
     t = mod(t, 6.0);
-    int i = int(floor(t));
-    return mix(c[i], c[(i + 1) % 6], smoothstep(0.0, 1.0, fract(t)));
+    bool b1 = t < 1.0, b2 = t < 2.0, b3 = t < 3.0, b4 = t < 4.0, b5 = t < 5.0;
+    vec3 from = b1 ? BLUE : b2 ? AQUA : b3 ? GREEN : b4 ? YELLOW : b5 ? ORANGE : PURPLE;
+    vec3 to = b1 ? AQUA : b2 ? GREEN : b3 ? YELLOW : b4 ? ORANGE : b5 ? PURPLE : BLUE;
+    return mix(from, to, smoothstep(0.0, 1.0, fract(t)));
 }
 
 // Pixel coordinates -> centered coordinates where y spans [-0.5, 0.5].
@@ -62,17 +64,25 @@ vec2 hash22(vec2 p) {
     return fract((q.xx + q.yz) * q.zy);
 }
 
-float noise(vec2 p) {
-    vec2 i = floor(p), f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
-    return mix(mix(hash21(i), hash21(i + vec2(1, 0)), f.x),
-               mix(hash21(i + vec2(0, 1)), hash21(i + vec2(1, 1)), f.x), f.y);
+// hash21 at the lattice point i (x), and at i + (1, 0), (0, 1) and (1, 1): one
+// fetch from a table, which costs less than a single hash. i must be whole.
+vec4 corners(vec2 i) {
+    return texelFetch(iNoise, ivec2(i) & 1023, 0);
 }
 
-// One-dimensional noise; each seed gives a different curve.
+float noise(vec2 p) {
+    vec2 i = floor(p), f = p - i;
+    f = f * f * (3.0 - 2.0 * f);
+    vec4 c = corners(i);
+    c.xy = mix(c.xy, c.zw, f.y);
+    return mix(c.x, c.y, f.x);
+}
+
+// One-dimensional noise; each whole seed gives a different curve.
 float noise1(float x, float seed) {
     float i = floor(x), f = x - i;
-    return mix(hash21(vec2(i, seed)), hash21(vec2(i + 1.0, seed)), f * f * (3.0 - 2.0 * f));
+    vec2 c = corners(vec2(i, seed)).xy;
+    return mix(c.x, c.y, f * f * (3.0 - 2.0 * f));
 }
 
 float fbm(vec2 p) {
