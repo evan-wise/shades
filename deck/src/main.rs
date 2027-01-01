@@ -22,7 +22,7 @@ mod hypr;
 mod net;
 mod news;
 mod query;
-mod settings;
+mod shades;
 mod socket;
 mod stage;
 mod windows;

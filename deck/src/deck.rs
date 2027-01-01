@@ -14,7 +14,7 @@ use crate::config::{expand, folder, Config, Kind};
 use crate::flight::{Flyer, Rect};
 use crate::news::News;
 use crate::query::Query;
-use crate::settings::Settings;
+use crate::shades::{Rest, Shades};
 use crate::stage::Stage;
 use crate::windows::Windows;
 use crate::Result;
@@ -104,6 +104,8 @@ pub struct Deck {
     /// The item that looks selected.
     chosen: RefCell<Option<Rc<Item>>>,
     mode: Cell<Mode>,
+    /// There while the deck is in the way of the shadepapers.
+    rest: RefCell<Option<Rest>>,
     /// Where the pointer was last seen.
     pointer: Cell<Option<(f64, f64)>>,
 }
@@ -112,12 +114,13 @@ impl Deck {
     pub fn build(config: &Config) -> Result<Rc<Self>> {
         style(config)?;
         let (mut slots, mut flyers, mut clipboard) = (Vec::<Slot>::new(), Vec::new(), None);
-        let grid = gtk4::Grid::builder().column_homogeneous(true).column_spacing(28).vexpand(true).hexpand(true).build();
-        grid.add_css_class("columns");
-        let mut left = 0;
-        for column in &config.columns {
-            let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 26);
-            for &kind in &column.cards {
+        let rows = gtk4::Grid::builder().row_homogeneous(true).vexpand(true).hexpand(true).build();
+        rows.add_css_class("rows");
+        let mut top = 0;
+        for row in &config.rows {
+            let grid = gtk4::Grid::builder().column_homogeneous(true).column_spacing(28).hexpand(true).build();
+            let mut left = 0;
+            for (kind, width) in row.sized() {
                 if slots.iter().any(|s| s.kind == kind) {
                     return Err(format!("the {kind:?} card is listed twice").to_lowercase().into());
                 }
@@ -126,23 +129,24 @@ impl Deck {
                     Kind::Clipboard => clipboard.insert(Clipboard::new(config.clips)).clone(),
                     Kind::News => News::new(config.feeds.clone(), config.headlines),
                     Kind::Clock => Clock::new(config),
-                    Kind::Settings => Settings::new(),
+                    Kind::Shades => Shades::new(),
                 };
                 let flyer = Flyer::new(&card.frame().root);
-                stack.append(&flyer);
+                grid.attach(&flyer, left, 0, width, 1);
+                left += width;
                 flyers.push(flyer);
                 card.frame().set_number(slots.len() + 1);
                 slots.push(Slot { kind, card, items: Items::default(), last: Cell::new(0), query: RefCell::default() });
             }
-            grid.attach(&stack, left, 0, column.width, 1);
-            left += column.width;
+            rows.attach(&grid, 0, top, 1, row.height);
+            top += row.height;
         }
         if slots.is_empty() {
             return Err("no cards are listed".into());
         }
         let line = Line::new();
         let page = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        page.append(&grid);
+        page.append(&rows);
         page.append(&line.root);
         let stage = Stage::new(&page, line.root.upcast_ref(), flyers);
         let deck = Rc::new_cyclic(|me| Deck {
@@ -156,6 +160,7 @@ impl Deck {
             at: Cell::new((0, 0)),
             chosen: RefCell::new(None),
             mode: Cell::new(Mode::Normal),
+            rest: RefCell::new(None),
             pointer: Cell::new(None),
         });
         let me = deck.me.clone();
@@ -170,6 +175,9 @@ impl Deck {
     fn make_window(&self) -> gtk4::Window {
         let window = gtk4::Window::new();
         window.add_css_class("deck");
+        if crate::card::small() {
+            window.add_css_class("small");
+        }
         window.init_layer_shell();
         window.set_namespace(Some("shades-deck"));
         window.set_layer(Layer::Overlay);
@@ -224,6 +232,8 @@ impl Deck {
         if self.open.get() {
             return;
         }
+        // Handed on, since an end and a new start could arrive in either order.
+        let rest = self.rest.take().unwrap_or_else(Rest::start);
         // One still on its way out turns around, in a window that has the keyboard.
         self.tear_down();
         self.open.set(true);
@@ -232,11 +242,19 @@ impl Deck {
         for (i, slot) in self.slots.iter().enumerate() {
             slot.query.take();
             slot.last.set(0);
-            slot.card.clone().load();
+            slot.card.clone().load(self.redrawer(i));
             slot.last.set(self.draw(i));
         }
-        let first = self.slots.iter().position(|s| s.items.len() > 0).unwrap_or(0);
-        self.stage.enter();
+        self.rest.replace(Some(rest));
+        let filled = |s: &Slot| s.items.len() > 0;
+        let first = self.slots.iter().position(|s| s.kind == Kind::Windows && filled(s));
+        let first = first.or_else(|| self.slots.iter().position(filled)).unwrap_or(0);
+        let me = self.me.clone();
+        self.stage.enter(move || {
+            if let Some(me) = me.upgrade().filter(|me| me.open.get()) {
+                me.settle();
+            }
+        });
         let window = self.make_window();
         window.present();
         self.window.replace(Some(window));
@@ -274,6 +292,7 @@ impl Deck {
         let Some(window) = self.window.take() else { return };
         window.set_child(None::<&gtk4::Widget>);
         window.destroy();
+        self.rest.take();
         self.chosen.take();
         for slot in &self.slots {
             slot.items.clear();
@@ -293,17 +312,23 @@ impl Deck {
         }
     }
 
+    /// Draws a card again when something new has come for it.
+    fn redrawer(&self, card: usize) -> Rc<dyn Fn()> {
+        let me = self.me.clone();
+        Rc::new(move || {
+            if let Some(me) = me.upgrade().filter(|me| me.open.get()) {
+                me.redraw(card);
+            }
+        })
+    }
+
+    fn settle(&self) {
+        self.slots.iter().for_each(|slot| slot.card.clone().settled());
+    }
+
     fn refresh(&self, force: bool) {
         for (i, slot) in self.slots.iter().enumerate() {
-            let me = self.me.clone();
-            slot.card.clone().refresh(
-                force,
-                Rc::new(move || {
-                    if let Some(me) = me.upgrade().filter(|me| me.open.get()) {
-                        me.redraw(i);
-                    }
-                }),
-            );
+            slot.card.clone().refresh(force, self.redrawer(i));
         }
     }
 
@@ -326,9 +351,10 @@ impl Deck {
         }
     }
 
-    fn reload(&self, card: usize) {
-        self.slots[card].card.clone().load();
-        self.redraw(card);
+    /// Draws one card anew and goes to its best item.
+    fn turn(&self, card: usize) {
+        let best = self.draw(card);
+        self.select(card, best);
     }
 
     fn slot(&self) -> &Slot {
@@ -443,7 +469,8 @@ impl Deck {
         match (item.act)() {
             After::Close => self.close(),
             After::CloseThen(then) => self.close_then(then),
-            After::Stay => self.reload(self.at.get().0),
+            After::Stay => self.redraw(self.at.get().0),
+            After::Turn => self.turn(self.at.get().0),
         }
     }
 
@@ -557,8 +584,12 @@ impl Deck {
         let (card, _) = self.at.get();
         let searched = !self.slot().query.borrow().is_empty();
         if escape {
-            // First what was searched for, then the deck.
-            return if searched { self.search("") } else { self.close() };
+            // First what the card has opened, then what was searched for.
+            return match () {
+                _ if self.slot().card.back() => self.turn(card),
+                _ if searched => self.search(""),
+                _ => self.close(),
+            };
         }
         if control && c != 'd' && c != 'u' || modifiers.intersects(gdk::ModifierType::SUPER_MASK | gdk::ModifierType::ALT_MASK) {
             return;
@@ -584,15 +615,17 @@ impl Deck {
             (_, 'x') => self.delete(),
             (_, 'i' | 'a') => self.insert(),
             (_, 'r') => {
-                for card in 0..self.slots.len() {
-                    self.reload(card);
+                for (i, slot) in self.slots.iter().enumerate() {
+                    slot.card.clone().load(self.redrawer(i));
+                    self.redraw(i);
                 }
+                self.settle();
                 self.refresh(true);
             }
             (_, 'q') => self.close(),
             _ => {
                 if self.slot().card.clone().key(c) {
-                    self.reload(card);
+                    self.redraw(card);
                 }
             }
         }

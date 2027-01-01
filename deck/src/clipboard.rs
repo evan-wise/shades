@@ -15,7 +15,7 @@ use crate::query::{Hit, Query};
 use crate::{socket, Result};
 
 /// Entries listed, and characters shown of each.
-const SHOWN: usize = 8;
+const SHOWN: usize = 30;
 const PREVIEW: usize = 90;
 /// Characters kept before the first one that a search found.
 const BEFORE: usize = 12;
@@ -117,7 +117,9 @@ impl Clipboard {
         editor.add_css_class("editor");
         let scroller = gtk4::ScrolledWindow::builder().child(&editor).hexpand(true).build();
         let halves = gtk4::Box::builder().spacing(14).homogeneous(true).vexpand(true).build();
-        halves.append(&list);
+        let texts =
+            gtk4::ScrolledWindow::builder().child(&list).hscrollbar_policy(gtk4::PolicyType::Never).build();
+        halves.append(&texts);
         halves.append(&scroller);
         frame.root.append(&halves);
         let history = RefCell::new(History { texts: Vec::new(), limit });

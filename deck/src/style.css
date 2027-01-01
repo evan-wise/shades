@@ -39,7 +39,21 @@
 .deck { background: none; }
 .deck scrolledwindow, .deck viewport, .deck flowbox, .deck flowboxchild { background: none; padding: 0; border: none; }
 
-.columns { padding: 34px 40px 26px 34px; }
+.rows { padding: 32px 40px 24px 34px; border-spacing: 0 24px; }
+
+.stack { border-spacing: 0 6px; }
+
+/* On a low screen. */
+.small .stack { border-spacing: 0 2px; }
+.small .state { margin: 0; padding: 0 6px; }
+.small scrollbar, .small scrollbar * { min-height: 8px; }
+.deck.small, .deck.small * { font-size: 12px; }
+.small .rows { padding: 14px 24px 14px 16px; border-spacing: 0 16px; }
+.small .card { padding-bottom: 7px; }
+.small .toggle .switch { padding: 0 4px; font-size: 11px; }
+.small .row { padding: 2px 6px; }
+.small .window { padding: 3px; }
+.small .sky, .small .story-title { font-size: 15px; }
 
 /* Inside the rim, which is 3 pixels wide. */
 .card { padding: 3px 3px 12px 3px; }
@@ -80,6 +94,14 @@
 .window.current { border-color: alpha(@accent-3, 0.6); }
 .title { font-size: 12px; }
 
+/* A story, as a pager prints it. */
+.picture { background: alpha(@ink-color, 0.55); border: 2px solid alpha(@alt-text-color, 0.35); margin-right: 18px; }
+.story-title { font-size: 16px; font-weight: bold; color: @bright-text-color; }
+.field { font-weight: bold; color: @accent-4; }
+.value { color: @alt-text-color; }
+.chip { padding: 3px 12px; font-weight: bold; color: @alt-text-color; background: alpha(@ink-color, 0.7); }
+.active .chip.selected { background: @accent-2; color: @ink-color; }
+
 /* One solid block of color. Fainter in cards that aren't in focus. */
 .selected { background-color: alpha(@accent-2, 0.25); }
 .active .selected { background-color: @accent-2; }
@@ -89,8 +111,8 @@
 
 .time { color: @bright-text-color; }
 .active .time { color: @accent-3; }
-.date { color: @alt-text-color; }
-.sky { font-size: 20px; font-weight: bold; }
+.date { font-size: 16px; color: @alt-text-color; }
+.sky { font-size: 24px; font-weight: bold; }
 
 .deck textview.editor, .deck textview.editor text { background: alpha(@ink-color, 0.45); }
 textview.editor { padding: 8px; border: 2px solid @border-color; }

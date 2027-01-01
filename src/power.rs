@@ -8,6 +8,7 @@
 use std::fs;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use nix::sys::socket::{
     bind, recv, socket, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType,
@@ -28,11 +29,13 @@ pub struct Power {
     battery: BatteryMode,
     on_ac: bool,
     paused: bool,
+    /// Something covers the wallpaper until then.
+    rest: Option<Instant>,
 }
 
 impl Power {
     pub fn new(battery: BatteryMode, on_ac: bool) -> Self {
-        Power { battery, on_ac, paused: !on_ac && battery == BatteryMode::Pause }
+        Power { battery, on_ac, paused: !on_ac && battery == BatteryMode::Pause, rest: None }
     }
 
     /// Acts only when the state differs from the last call, so re-checks never
@@ -59,6 +62,16 @@ impl Power {
 
     pub fn paused(&self) -> bool {
         self.paused
+    }
+
+    /// Stands still for `time`. Nothing else ends or outlasts it, and it changes
+    /// nothing of whether the animation is paused.
+    pub fn set_rest(&mut self, time: Duration, now: Instant) {
+        self.rest = (!time.is_zero()).then(|| now + time);
+    }
+
+    pub fn resting(&self, now: Instant) -> bool {
+        self.rest.is_some_and(|until| now < until)
     }
 
     pub fn throttled(&self) -> bool {
@@ -186,6 +199,17 @@ mod tests {
         assert!(p.paused());
         p.set_ac(true);
         assert!(!p.paused());
+    }
+
+    #[test]
+    fn a_rest_ends_by_itself_and_leaves_the_pause_alone() {
+        let (mut p, now) = (Power::new(BatteryMode::Pause, true), Instant::now());
+        p.set_rest(Duration::from_secs(5), now);
+        assert!(p.resting(now) && !p.paused());
+        assert!(!p.resting(now + Duration::from_secs(5)));
+        p.set_paused(true);
+        p.set_rest(Duration::ZERO, now);
+        assert!(!p.resting(now) && p.paused());
     }
 
     #[test]

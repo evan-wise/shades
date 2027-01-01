@@ -4,7 +4,7 @@
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
-use gtk4::{graphene, gsk};
+use gtk4::{gdk, graphene, gsk};
 
 /// How far around the center a card starts from where it will end, in radians.
 const SWIRL: f32 = 0.7;
@@ -87,6 +87,28 @@ mod imp {
     pub struct Flyer {
         pub child: RefCell<Option<gtk4::Widget>>,
         pub pose: Cell<Pose>,
+        pub opacity: Cell<f64>,
+        /// The child as a picture, and the drawing it was made from.
+        pub shot: RefCell<Option<(gsk::RenderNode, gdk::Texture)>>,
+    }
+
+    impl Flyer {
+        /// The child drawn in full once and kept until it looks different. Letters
+        /// would otherwise be drawn anew at every size on the way in, and every
+        /// card for each step of the liquid behind it.
+        fn picture(&self, node: &gsk::RenderNode, size: (f32, f32), scale: f32) -> Option<gdk::Texture> {
+            if let Some((_, texture)) = self.shot.borrow().as_ref().filter(|(of, _)| of.as_ptr() == node.as_ptr()) {
+                return Some(texture.clone());
+            }
+            let renderer = self.obj().native()?.renderer()?;
+            let large = gtk4::Snapshot::new();
+            large.scale(scale, scale);
+            large.append_node(node);
+            let bounds = graphene::Rect::new(0.0, 0.0, (size.0 * scale).ceil(), (size.1 * scale).ceil());
+            let texture = renderer.render_texture(large.to_node()?, Some(&bounds));
+            self.shot.replace(Some((node.clone(), texture.clone())));
+            Some(texture)
+        }
     }
 
     #[glib::object_subclass]
@@ -111,22 +133,47 @@ mod imp {
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             let Some(child) = self.child.borrow().clone() else { return };
-            let pose = self.pose.get();
-            let move_by = (pose != HOME).then(|| {
-                let (w, h) = (width as f32 / 2.0, height as f32 / 2.0);
-                gsk::Transform::new()
-                    .translate(&graphene::Point::new(w + pose.x, h + pose.y))
-                    .rotate(pose.angle.to_degrees())
-                    .scale(pose.scale, pose.scale)
-                    .translate(&graphene::Point::new(-w, -h))
-            });
-            child.allocate(width, height, baseline, move_by);
+            child.allocate(width, height, baseline, None);
+            self.shot.take();
+        }
+
+        fn unrealize(&self) {
+            self.shot.take(); // it belongs to the window's renderer
+            self.parent_unrealize();
+        }
+
+        fn snapshot(&self, snapshot: &gtk4::Snapshot) {
+            let Some(child) = self.child.borrow().clone() else { return };
+            let (me, inner) = (self.obj(), gtk4::Snapshot::new());
+            me.snapshot_child(&child, &inner);
+            let Some(node) = inner.to_node() else { return };
+            let (w, h, pose) = (me.width() as f32, me.height() as f32, self.pose.get());
+            let scale = me.native().and_then(|n| n.surface()).map_or(1.0, |s| s.scale() as f32);
+            snapshot.push_opacity(self.opacity.get());
+            // Between whole pixels a picture would blur, so there the card itself is
+            // drawn once it is in place.
+            let picture = (pose != HOME || scale.fract() == 0.0).then(|| self.picture(&node, (w, h), scale)).flatten();
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(w / 2.0 + pose.x, h / 2.0 + pose.y));
+            snapshot.rotate(pose.angle.to_degrees());
+            snapshot.scale(pose.scale, pose.scale);
+            snapshot.translate(&graphene::Point::new(-w / 2.0, -h / 2.0));
+            match picture {
+                Some(texture) => {
+                    let (tw, th) = (texture.width() as f32 / scale, texture.height() as f32 / scale);
+                    snapshot.append_texture(&texture, &graphene::Rect::new(0.0, 0.0, tw, th));
+                }
+                None => snapshot.append_node(&node),
+            }
+            snapshot.restore();
+            snapshot.pop();
         }
     }
 }
 
 glib::wrapper! {
-    /// Lays out its one child as if it weren't there, but draws it at a `Pose`.
+    /// Lays out its one child as if it weren't there, but draws it at a `Pose`, from
+    /// a picture of it.
     pub struct Flyer(ObjectSubclass<imp::Flyer>)
         @extends gtk4::Widget,
         @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
@@ -136,8 +183,8 @@ impl Flyer {
     pub fn new(child: &impl IsA<gtk4::Widget>) -> Self {
         let me: Self = glib::Object::new();
         child.set_parent(&me);
-        me.set_vexpand(child.compute_expand(gtk4::Orientation::Vertical));
-        me.set_hexpand(child.compute_expand(gtk4::Orientation::Horizontal));
+        me.set_vexpand(true);
+        me.set_hexpand(true);
         me.imp().child.replace(Some(child.clone().upcast()));
         me
     }
@@ -148,7 +195,13 @@ impl Flyer {
 
     pub fn set_pose(&self, pose: Pose) {
         if self.imp().pose.replace(pose) != pose {
-            self.queue_allocate();
+            self.queue_draw();
+        }
+    }
+
+    pub fn fade(&self, opacity: f32) {
+        if self.imp().opacity.replace(opacity.into()) != f64::from(opacity) {
+            self.queue_draw();
         }
     }
 }

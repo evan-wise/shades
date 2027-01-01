@@ -11,24 +11,30 @@ weather = true                    # from open-meteo.com, which needs no account
 # place_name = "New York"
 # units = "imperial"              # default: by locale
 
-headlines = 8                     # from each feed
+headlines = 12                    # from each feed
 clips = 30                        # clipboard texts remembered, never on disk
 
-# Cards: windows, clipboard, news, clock, settings.
-[[columns]]
-width = 5
-cards = ["windows", "clipboard"]
+# Cards: clock, shades, windows, clipboard, news. `height` is a row's share of the
+# screen, and `widths` are its cards' shares of the row.
+[[rows]]
+height = 1
+cards = ["clock", "shades"]
 
-[[columns]]
-width = 3
-cards = ["clock", "news", "settings"]
+[[rows]]
+height = 2
+cards = ["windows"]
 
-# RSS or Atom. Reuters and AP have no public feeds any more, so the defaults are
-# Google News's listings of their sites.
+[[rows]]
+height = 1
+cards = ["clipboard", "news"]
+widths = [1, 2]
+
+# RSS or Atom, a column for each, three to a page. Reuters and AP have no public
+# feeds any more, so the defaults are Bing's listings of their sites.
 [[feeds]]
 name = "Reuters"
-url = "https://news.google.com/rss/search?q=when:24h+site:reuters.com&hl=en-US&gl=US&ceid=US:en"
+url = "https://www.bing.com/news/search?q=site%3Areuters.com&format=rss"
 
 [[feeds]]
 name = "AP News"
-url = "https://news.google.com/rss/search?q=when:24h+site:apnews.com/article&hl=en-US&gl=US&ceid=US:en"
+url = "https://www.bing.com/news/search?q=site%3Aapnews.com&format=rss"

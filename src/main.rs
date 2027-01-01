@@ -641,6 +641,7 @@ impl App {
                 }
             }
             Some(Request::Pause(switch)) => power.set_paused(switch.apply(power.paused())),
+            Some(Request::Rest(time)) => power.set_rest(time, Instant::now()),
             Some(Request::Hold(switch)) => {
                 self.cycle.hold(switch.apply(self.cycle.held), t);
                 self.remember_held();
@@ -928,7 +929,7 @@ fn run(args: &Args) -> Result<()> {
     let watcher = power::Watcher::open();
     let mut power = Power::new(args.battery, power::on_ac());
     // Scanning for hyprlock is pointless while paused anyway.
-    let animating = |power: &Power| !power.paused() && !power::screen_locked();
+    let animating = |power: &Power| !power.paused() && !power.resting(Instant::now()) && !power::screen_locked();
     let mut awake = animating(&power);
     let mut next_check = Instant::now() + RECHECK;
     // Others' GPU load matters only while the wallpaper would otherwise run.
@@ -949,8 +950,9 @@ fn run(args: &Args) -> Result<()> {
         }
         let animate = awake && !yielding;
         app.night.step(f64::from(sky::now().sun[1]), Instant::now());
-        // A pause takes a moment: frames go on until time has come to rest.
-        let drawing = animate || !app.tempo.stopped();
+        // A pause takes a moment: frames go on until time has come to a stop. What
+        // covers the wallpaper needs the GPU at once.
+        let drawing = animate || (!app.tempo.stopped() && !power.resting(Instant::now()));
         if drawing {
             let fps = if power.throttled() { args.low_fps } else { args.fps };
             app.draw_due(fps, animate, &qh)?;

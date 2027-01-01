@@ -14,16 +14,33 @@ pub enum Kind {
     Clipboard,
     News,
     Clock,
-    Settings,
+    Shades,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Column {
-    /// Its share of the screen's width.
+pub struct Row {
+    /// Its share of the screen's height.
     #[serde(default = "one")]
-    pub width: i32,
+    pub height: i32,
     pub cards: Vec<Kind>,
+    /// Each card's share of the width. All the same if left out.
+    #[serde(default)]
+    pub widths: Vec<i32>,
+}
+
+impl Row {
+    pub fn sized(&self) -> impl Iterator<Item = (Kind, i32)> + '_ {
+        self.cards.iter().enumerate().map(|(i, &card)| (card, self.widths.get(i).copied().unwrap_or(1)))
+    }
+
+    fn valid(&self) -> bool {
+        let sizes = 1..=20;
+        sizes.contains(&self.height)
+            && self.widths.iter().all(|w| sizes.contains(w))
+            && !self.cards.is_empty()
+            && (self.widths.is_empty() || self.widths.len() == self.cards.len())
+    }
 }
 
 fn one() -> i32 {
@@ -49,7 +66,7 @@ pub enum Units {
 pub struct Config {
     /// A file of `@define-color` lines that recolors the deck.
     pub colors: PathBuf,
-    pub columns: Vec<Column>,
+    pub rows: Vec<Row>,
     pub feeds: Vec<Feed>,
     /// Headlines shown from each feed.
     pub headlines: usize,
@@ -66,23 +83,21 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        // Neither agency has a public feed any more, so these are Google News's
-        // listings of their sites.
-        let google = |site: &str| {
-            format!("https://news.google.com/rss/search?q=when:24h+site:{site}&hl=en-US&gl=US&ceid=US:en")
-        };
+        // Neither agency has a public feed any more, so these are Bing's listings
+        // of their sites, which have summaries and pictures.
+        let bing = |site: &str| format!("https://www.bing.com/news/search?q=site%3A{site}&format=rss");
         Config {
             colors: "~/.config/theme/generated/waybar.css".into(),
-            columns: vec![
-                Column { width: 5, cards: vec![Kind::Windows, Kind::Clipboard] },
-                Column { width: 3, cards: vec![Kind::Clock, Kind::News, Kind::Settings] },
+            rows: vec![
+                Row { height: 1, cards: vec![Kind::Clock, Kind::Shades], widths: vec![] },
+                Row { height: 2, cards: vec![Kind::Windows], widths: vec![] },
+                Row { height: 1, cards: vec![Kind::Clipboard, Kind::News], widths: vec![1, 2] },
             ],
             feeds: vec![
-                Feed { name: "Reuters".into(), url: google("reuters.com") },
-                // Only the articles; its section pages are listed too.
-                Feed { name: "AP News".into(), url: google("apnews.com/article") },
+                Feed { name: "Reuters".into(), url: bing("reuters.com") },
+                Feed { name: "AP News".into(), url: bing("apnews.com") },
             ],
-            headlines: 8,
+            headlines: 12,
             place: None,
             place_name: None,
             weather: true,
@@ -121,8 +136,8 @@ impl Config {
 
     fn parse(text: &str) -> Result<Self> {
         let config: Config = toml::from_str(text)?;
-        if config.columns.is_empty() || config.columns.iter().any(|c| !(1..=20).contains(&c.width)) {
-            return Err("columns need widths from 1 to 20".into());
+        if config.rows.is_empty() || !config.rows.iter().all(Row::valid) {
+            return Err("rows need cards, a height from 1 to 20, and as many widths as cards or none".into());
         }
         if let Some(feed) = config.feeds.iter().find(|f| !crate::net::is_web(&f.url)) {
             return Err(format!("feed {}: only http and https", feed.name).into());
@@ -157,8 +172,8 @@ mod tests {
 
     #[test]
     fn rejects_mistakes() {
-        for bad in ["colour = 1", "place = 'here'", "columns = []", "[[feeds]]\nname = 'x'\nurl = 'file:///etc/passwd'",
-                    "[[columns]]\ncards = ['stocks']"] {
+        for bad in ["colour = 1", "place = 'here'", "rows = []", "[[feeds]]\nname = 'x'\nurl = 'file:///etc/passwd'",
+                    "[[rows]]\ncards = ['stocks']", "[[rows]]\ncards = ['news']\nwidths = [1, 2]", "[[rows]]\nheight = 0\ncards = ['news']"] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }
     }

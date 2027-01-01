@@ -2,6 +2,7 @@
 // One card: a pane of liquid, iridescent glass in a spectral rim, on a hard
 // offset shadow. Everything is in pixels; the output is premultiplied.
 precision highp float;
+precision highp sampler2D;
 
 uniform vec2 uCenter;      // of the card, from the top left of the screen
 uniform vec2 uHalf;        // half its size
@@ -11,6 +12,9 @@ uniform float uUnit;       // pixels in one layout unit
 uniform float uFocus;      // 0 to 1
 uniform float uTime;
 uniform float uHeight;
+uniform sampler2D uLiquid;
+uniform vec2 uRest;        // the card's center when it is in place, in layout units
+uniform vec2 uScreen;      // in layout units
 uniform vec3 uTint[4];
 uniform vec3 uBase;
 uniform vec2 uAlpha;       // at rest and in focus
@@ -34,18 +38,6 @@ vec3 spectrum(float x) {
     return mix(uTint[i], uTint[(i + 1) % 4], smoothstep(0.0, 1.0, fract(x)));
 }
 
-// Height of the liquid: waves that push each other around.
-float surface(vec2 p) {
-    float t = uTime * 0.22, h = 0.0, a = 1.0;
-    for (int i = 0; i < 4; i++) {
-        p += 0.55 * vec2(sin(p.y * 1.1 + t + float(i) * 1.7), cos(p.x * 1.3 - t * 0.8 + float(i) * 2.3));
-        h += a * sin(p.x * 0.9 + p.y * 0.7 + t * 0.6);
-        p = mat2(1.28, 0.96, -0.96, 1.28) * p * 0.85;
-        a *= 0.52;
-    }
-    return h;
-}
-
 float hash(vec2 p) {
     vec3 q = fract(vec3(p.xyx) * 0.1031);
     q += dot(q, q.yzx + 33.33);
@@ -60,22 +52,9 @@ void main() {
     float edge = box(p, uHalf);
     float pane = fill(edge), rim = pane * (1.0 - fill(edge + RIM));
 
-    // The liquid lies still on the screen, so that it runs on from card to card,
-    // and is carried along by a card in flight.
-    vec2 q = (p + uCenter / uUnit) / 300.0;
-    const float E = 0.02;
-    float h = surface(q);
-    vec2 slope = vec2(surface(q + vec2(E, 0.0)) - h, surface(q + vec2(0.0, E)) - h) / E;
-    vec3 n = normalize(vec3(-slope * 0.55, 1.0));
-    // A film's color goes by its thickness and the angle it is seen at.
-    vec3 film = spectrum(h * 0.42 + n.x * 0.24 + n.y * 0.14 + uTime * 0.006);
-    float lean = 1.0 - n.z;
-    vec3 glass = mix(uBase, film, (0.11 + 0.42 * lean) * mix(1.0, 0.70, uFocus));
-    float light = pow(max(dot(n, normalize(vec3(-0.45, -0.6, 0.66))), 0.0), 14.0);
-    glass += light * mix(0.11, 0.09, uFocus);
-    // Where waves fold, light gathers into fine threads.
-    float fold = abs(fract(h * 0.85 + uTime * 0.01) - 0.5) * 2.0;
-    glass += film * exp(-fold * fold * 90.0) * mix(0.16, 0.12, uFocus) * smoothstep(0.02, 0.25, lean);
+    // The liquid runs on from card to card, and is carried along by one in flight.
+    vec4 liquid = texture(uLiquid, (p + uRest) / uScreen) * mix(1.0, 0.72, uFocus);
+    vec3 glass = uBase * (1.0 - liquid.a) + liquid.rgb;
 
     float around = atan(p.y / uHalf.y, p.x / uHalf.x) / 6.2831853;
     vec3 edging = spectrum(around + uTime * 0.03) * mix(0.72, 1.12, uFocus);

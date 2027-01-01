@@ -1,4 +1,5 @@
-//! Switches for the wallpaper program, over its control socket.
+//! The control panel for `shades`, over its control socket: overshades, which lie
+//! over the whole screen, and shadepapers, the wallpapers.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -8,6 +9,7 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gtk4::prelude::*;
+use gtk4::{gio, glib};
 
 use crate::card::{empty, label, marked, section, After, Card, Frame, Item, Items};
 use crate::query::Query;
@@ -65,12 +67,13 @@ pub fn ask(request: &str) -> Result<Status> {
 }
 
 /// Something to switch on and off: its key, its name, and its request.
-const SWITCHES: [(char, &str, &str); 4] = [
-    ('N', "Night colors", "night toggle"),
-    ('R', "Red screen", "red toggle"),
-    ('H', "Hold wallpaper", "hold toggle"),
-    ('p', "Pause motion", "pause toggle"),
-];
+type Switch = (char, &'static str, &'static str);
+const OVERSHADES: [Switch; 2] = [('N', "Night colors", "night toggle"), ('R', "Red screen", "red toggle")];
+const SHADEPAPERS: [Switch; 2] = [('H', "Hold", "hold toggle"), ('p', "Pause", "pause toggle")];
+
+/// How long shadepapers stand still when asked to, and how often to ask again while
+/// the deck is open, in seconds. They move again by themselves if the deck dies.
+const REST: (u32, u32) = (15, 5);
 
 impl Status {
     /// None for what this `shades` or screen can't do.
@@ -102,21 +105,55 @@ impl Status {
     }
 }
 
-/// The control panel for `shades`.
-pub struct Settings {
+/// An error is kept as words, since it comes from another thread.
+type Answer = std::result::Result<Status, String>;
+
+pub struct Shades {
     frame: Frame,
+    over: gtk4::Box,
     switches: gtk4::Grid,
-    shaders: gtk4::FlowBox,
-    scroller: gtk4::ScrolledWindow,
+    papers: gtk4::FlowBox,
     state: gtk4::Box,
-    status: RefCell<Result<Status>>,
+    status: RefCell<Answer>,
 }
 
-impl Settings {
+/// Asks on another thread: an answer may take as long as a frame of the wallpaper.
+async fn ask_aside(request: String) -> Answer {
+    let answer = gio::spawn_blocking(move || ask(&request).map_err(|e| e.to_string())).await;
+    answer.unwrap_or_else(|_| Err("no answer".into()))
+}
+
+/// Keeps the shadepapers still while the deck covers them, until it is dropped.
+pub struct Rest(Option<glib::SourceId>);
+
+impl Rest {
+    pub fn start() -> Self {
+        // An older `shades` refuses this, and moves on.
+        let still = || drop(glib::spawn_future_local(ask_aside(format!("rest {}", REST.0))));
+        still();
+        Rest(Some(glib::timeout_add_seconds_local(REST.1, move || {
+            still();
+            glib::ControlFlow::Continue
+        })))
+    }
+}
+
+impl Drop for Rest {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.take() {
+            id.remove();
+        }
+        glib::spawn_future_local(ask_aside("rest 0".into()));
+    }
+}
+
+impl Shades {
     pub fn new() -> Rc<Self> {
-        let frame = Frame::new("settings", "SHADES");
-        let switches = gtk4::Grid::builder().column_homogeneous(true).column_spacing(14).row_spacing(2).build();
-        let shaders = gtk4::FlowBox::builder()
+        let frame = Frame::new("shades", "SHADES");
+        let column = || gtk4::Box::builder().orientation(gtk4::Orientation::Vertical).css_classes(["stack"]).build();
+        let over = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        let switches = gtk4::Grid::builder().column_homogeneous(true).column_spacing(14).build();
+        let papers = gtk4::FlowBox::builder()
             .selection_mode(gtk4::SelectionMode::None)
             .homogeneous(true)
             .min_children_per_line(3)
@@ -124,24 +161,49 @@ impl Settings {
             .valign(gtk4::Align::Start)
             .focusable(false)
             .build();
-        let scroller = gtk4::ScrolledWindow::builder()
-            .child(&shaders)
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .propagate_natural_height(true)
-            .max_content_height(190)
-            .build();
+        let scroller =
+            gtk4::ScrolledWindow::builder().child(&papers).hscrollbar_policy(gtk4::PolicyType::Never).vexpand(true).build();
         let state = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        frame.root.append(&switches);
-        frame.root.append(&section("wallpaper"));
-        frame.root.append(&scroller);
-        frame.root.append(&state);
-        Rc::new(Settings { frame, switches, shaders, scroller, state, status: RefCell::new(Ok(Status::default())) })
+        let (left, right) = (column(), column());
+        left.append(&section("overshades"));
+        left.append(&over);
+        right.append(&section("shadepapers"));
+        right.append(&switches);
+        right.append(&scroller);
+        right.append(&state);
+        let halves = gtk4::Grid::builder().column_homogeneous(true).column_spacing(22).vexpand(true).build();
+        halves.attach(&left, 0, 0, 2, 1);
+        halves.attach(&right, 2, 0, 3, 1);
+        frame.root.append(&halves);
+        Rc::new(Shades { frame, over, switches, papers, state, status: RefCell::new(Ok(Status::default())) })
     }
-}
 
-fn send(request: &str) {
-    if let Err(e) = ask(request) {
-        eprintln!("shades-deck: {request}: {e}");
+    /// Carries out a request and keeps the status it brings back.
+    fn send(&self, request: &str) {
+        match ask(request) {
+            Ok(status) => drop(self.status.replace(Ok(status))),
+            Err(e) => eprintln!("shades-deck: {request}: {e}"),
+        }
+    }
+
+    /// The row of a switch. None for what can't be switched here.
+    fn switch(self: &Rc<Self>, (key, name, request): Switch, status: &Status, items: Option<&Items>) -> Option<gtk4::Box> {
+        let on = status.switch(key)?;
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        row.add_css_class("row");
+        row.append(&label(&key.to_string(), "key"));
+        let name = label(name, "name");
+        name.set_hexpand(true);
+        row.append(&name);
+        row.append(&toggle(on));
+        if let Some(items) = items {
+            let me = self.clone();
+            items.add(Item::new(&row, move || {
+                me.send(request);
+                After::Stay
+            }));
+        }
+        Some(row)
     }
 }
 
@@ -163,7 +225,7 @@ fn toggle(on: bool) -> gtk4::Box {
     toggle
 }
 
-impl Card for Settings {
+impl Card for Shades {
     fn frame(&self) -> &Frame {
         &self.frame
     }
@@ -173,48 +235,45 @@ impl Card for Settings {
     }
 
     fn hints(&self) -> &'static str {
-        "n next wallpaper  N R H p switch"
+        "n next shadepaper  N R H p switch"
     }
 
-    fn load(self: Rc<Self>) {
-        drop(self.status.replace(ask("status")));
+    /// Until the answer is there, shows what was last known.
+    fn load(self: Rc<Self>, changed: Rc<dyn Fn()>) {
+        glib::spawn_future_local(async move {
+            let status = ask_aside("status".into()).await;
+            if *self.status.borrow() != status {
+                drop(self.status.replace(status));
+                changed();
+            }
+        });
     }
 
-    /// Searches the wallpapers.
+    /// Searches the shadepapers.
     fn draw(self: Rc<Self>, items: &Items, query: &Query) -> usize {
         while let Some(child) = self.switches.first_child() {
             self.switches.remove(&child);
         }
-        self.shaders.remove_all();
+        self.papers.remove_all();
+        empty(&self.over);
         empty(&self.state);
-        // A search must not make the card shrink and the others jump.
-        let height = if query.is_empty() { -1 } else { self.scroller.min_content_height().max(self.scroller.height()) };
-        self.scroller.set_min_content_height(height);
         let status = self.status.borrow();
         let s = match &*status {
             Ok(s) => s,
             Err(e) => {
-                self.state.append(&label(&e.to_string(), "state"));
+                self.state.append(&label(e, "state"));
                 return 0;
             }
         };
-        let there = SWITCHES.iter().filter_map(|&(key, name, request)| Some((key, name, request, s.switch(key)?)));
-        for (i, (key, name, request, on)) in there.enumerate() {
-            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-            row.add_css_class("row");
-            row.append(&label(&key.to_string(), "key"));
-            let name = label(name, "name");
-            name.set_hexpand(true);
-            row.append(&name);
-            row.append(&toggle(on));
-            self.switches.attach(&row, i as i32 % 2, i as i32 / 2, 1, 1);
-            // A search is for a wallpaper.
-            if query.is_empty() {
-                items.add(Item::new(&row, move || {
-                    send(request);
-                    After::Stay
-                }));
-            }
+        let reached = query.is_empty().then_some(items);
+        for row in OVERSHADES.iter().filter_map(|&w| self.switch(w, s, reached)) {
+            self.over.append(&row);
+        }
+        if self.over.first_child().is_none() {
+            self.over.append(&label("not on this screen", "dim"));
+        }
+        for (i, row) in SHADEPAPERS.iter().filter_map(|&w| self.switch(w, s, reached)).enumerate() {
+            self.switches.attach(&row, i as i32, 0, 1, 1);
         }
         let (mut best, mut top) = (0, i32::MIN);
         for name in &s.shaders {
@@ -227,13 +286,13 @@ impl Card for Settings {
             if showing {
                 row.add_css_class("showing");
             }
-            self.shaders.append(&row);
+            self.papers.append(&row);
             if !query.is_empty() && hit.score > top {
                 (best, top) = (items.len(), hit.score);
             }
-            let request = format!("show {name}");
+            let (me, request) = (self.clone(), format!("show {name}"));
             items.add(Item::new(&row, move || {
-                send(&request);
+                me.send(&request);
                 After::Stay
             }));
         }
@@ -246,12 +305,13 @@ impl Card for Settings {
     }
 
     fn key(self: Rc<Self>, key: char) -> bool {
+        let mut switches = OVERSHADES.iter().chain(&SHADEPAPERS);
         let request = match (&*self.status.borrow(), key) {
             (Ok(s), 'n') => s.another().map(|name| format!("show {name}")),
-            (Ok(s), _) => SWITCHES.iter().find(|w| w.0 == key && s.switch(key).is_some()).map(|w| w.2.to_string()),
+            (Ok(s), _) => switches.find(|w| w.0 == key && s.switch(key).is_some()).map(|w| w.2.to_string()),
             _ => None,
         };
-        request.as_deref().map(send).is_some()
+        request.as_deref().map(|r| self.send(r)).is_some()
     }
 }
 

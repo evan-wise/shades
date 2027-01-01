@@ -4,6 +4,8 @@ use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use gtk4::{glib, graphene};
 
+use crate::card;
+
 /// Rows of three bits. Others take the room of a space.
 fn rows(c: char) -> Option<[u8; 5]> {
     Some(match c {
@@ -43,9 +45,10 @@ fn blocks(text: &str) -> (Vec<(i32, i32)>, i32) {
     (all, (x - 1).max(0))
 }
 
-/// A block's size and the seam between two.
-const BLOCK: (i32, i32) = (11, 12);
-const SEAM: i32 = 2;
+/// A block's width and height, and the seam between two.
+fn block() -> (i32, i32, i32) {
+    if card::small() { (11, 12, 2) } else { (18, 19, 3) }
+}
 
 mod imp {
     use super::*;
@@ -65,18 +68,20 @@ mod imp {
 
     impl WidgetImpl for Digits {
         fn measure(&self, orientation: gtk4::Orientation, _: i32) -> (i32, i32, i32, i32) {
+            let (w, h, seam) = block();
             let size = match orientation {
-                gtk4::Orientation::Horizontal => blocks(&self.0.borrow()).1 * (BLOCK.0 + SEAM),
-                _ => 5 * (BLOCK.1 + SEAM),
+                gtk4::Orientation::Horizontal => blocks(&self.0.borrow()).1 * (w + seam),
+                _ => 5 * (h + seam),
             };
             (size, size, -1, -1)
         }
 
         fn snapshot(&self, snapshot: &gtk4::Snapshot) {
             let color = self.obj().color();
+            let (w, h, seam) = block();
             for (x, y) in blocks(&self.0.borrow()).0 {
-                let (x, y) = (x * (BLOCK.0 + SEAM), y * (BLOCK.1 + SEAM));
-                snapshot.append_color(&color, &graphene::Rect::new(x as f32, y as f32, BLOCK.0 as f32, BLOCK.1 as f32));
+                let (x, y) = (x * (w + seam), y * (h + seam));
+                snapshot.append_color(&color, &graphene::Rect::new(x as f32, y as f32, w as f32, h as f32));
             }
         }
     }

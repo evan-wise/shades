@@ -12,7 +12,7 @@ use crate::config::{Config, Units};
 use crate::card::{label, Card, Frame, Items};
 use crate::digits::Digits;
 use crate::query::Query;
-use crate::{net, settings};
+use crate::{net, shades};
 
 const STALE: Duration = Duration::from_secs(900);
 
@@ -58,9 +58,9 @@ impl Clock {
         let frame = Frame::new("clock", "CLOCK");
         let (time, date) = (Digits::new(), label("", "date"));
         let (sky, details) = (label("", "sky"), label("", "dim"));
-        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 24);
+        let row = gtk4::Box::builder().spacing(40).valign(gtk4::Align::Center).vexpand(true).build();
         let (left, right) =
-            (gtk4::Box::new(gtk4::Orientation::Vertical, 8), gtk4::Box::new(gtk4::Orientation::Vertical, 4));
+            (gtk4::Box::new(gtk4::Orientation::Vertical, 14), gtk4::Box::new(gtk4::Orientation::Vertical, 8));
         right.set_valign(gtk4::Align::Center);
         right.set_hexpand(true);
         details.set_ellipsize(gtk4::pango::EllipsizeMode::None);
@@ -114,41 +114,44 @@ impl Clock {
         }
     }
 
-    /// Fetches the weather if it is stale. `sun` is where `shades` takes us to be.
-    fn fetch(self: &Rc<Self>, force: bool, sun: impl FnOnce() -> Option<(f64, f64)>) {
+    /// Fetches the weather if it is stale. Without a place of
+    /// our own, it is for where `shades` takes us to be.
+    fn fetch(self: &Rc<Self>, force: bool) {
         if !self.weather || (!force && self.asked.get().is_some_and(|t| t.elapsed() < STALE)) {
             return;
         }
-        let Some((lat, lon)) = self.place.or_else(sun) else {
-            self.details.set_text("For the weather, set place in deck.toml");
-            return;
-        };
         self.asked.set(Some(Instant::now()));
         let units = match self.units {
             Units::Metric => "",
             Units::Imperial => "&temperature_unit=fahrenheit&wind_speed_unit=mph",
         };
-        let url = format!(
+        let forecast = move |(lat, lon): (f64, f64)| format!(
             "https://api.open-meteo.com/v1/forecast?latitude={lat:.2}&longitude={lon:.2}\
              &current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m\
              &daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max\
              &forecast_days=1&timezone=auto{units}"
         );
-        // Say so when the place is a guess: a time zone can be a thousand miles wide.
-        let place = match (&self.place_name, self.place) {
-            (Some(name), _) => name.clone(),
-            (None, Some(_)) => String::new(),
-            (None, None) => format!("near {lat:.1}, {lon:.1}, by time zone"),
-        };
+        let (own, name) = (self.place, self.place_name.clone());
         let me = self.clone();
         glib::spawn_future_local(async move {
             let answer = gio::spawn_blocking(move || {
-                serde_json::from_slice::<Forecast>(&net::get(&url)?).map_err(|e| format!("bad reply: {e}"))
+                let sun = || shades::ask("status").ok().and_then(|s| s.place);
+                let (lat, lon) = own.or_else(sun).ok_or("set place in deck.toml")?;
+                // Say so when the place is a guess: a time zone can be a thousand
+                // miles wide.
+                let place = match (name, own) {
+                    (Some(name), _) => name,
+                    (None, Some(_)) => String::new(),
+                    (None, None) => format!("near {lat:.1}, {lon:.1}, by time zone"),
+                };
+                let reply = net::get(&forecast((lat, lon)))?;
+                let forecast = serde_json::from_slice::<Forecast>(&reply).map_err(|e| format!("bad reply: {e}"))?;
+                Ok((forecast, place))
             })
             .await
-            .unwrap_or_else(|_| Err("no weather".into()));
+            .unwrap_or_else(|_| Err("no weather".to_string()));
             match answer {
-                Ok(forecast) => {
+                Ok((forecast, place)) => {
                     let (sky, details) = describe(&forecast, me.units);
                     me.sky.set_text(&sky);
                     me.details.set_text(&[details, place].join("\n"));
@@ -169,7 +172,8 @@ impl Card for Clock {
         &self.frame
     }
 
-    fn load(self: Rc<Self>) {
+    fn load(self: Rc<Self>, _: Rc<dyn Fn()>) {
+        self.time.queue_resize(); // the screens may have changed
         self.start();
     }
 
@@ -178,7 +182,7 @@ impl Card for Clock {
     }
 
     fn refresh(self: Rc<Self>, force: bool, _: Rc<dyn Fn()>) {
-        self.fetch(force, || settings::ask("status").ok().and_then(|s| s.place));
+        self.fetch(force);
     }
 
     fn closed(&self) {

@@ -10,7 +10,8 @@ target/release/shades --shader-dir shaders
 ```
 
 See `shades --help` for the options. A running one takes requests on a socket
-(`src/control.rs`): switch or load a shader, pause, night colors, a red screen.
+(`src/control.rs`): switch or load a shader, pause,
+rest while something covers it, night colors, a red screen.
 
 Two more programs live here. Neither is built by a plain `cargo build`.
 
@@ -39,8 +40,9 @@ tools, as the example does, since that text can come from strangers.
 
 ## shades-deck: a glassy overlay
 
-Open windows by workspace, clipboard history with an editor, news, clock and
-weather, and a control panel for the wallpaper, with vim's keys. Needs GTK 4 and
+Clock and weather, a control panel for overshades (night colors, a red screen) and
+shadepapers (the wallpapers), open windows by workspace, clipboard history with an
+editor, and news, with vim's keys. Shadepapers stand still while it is open. Needs GTK 4 and
 `gtk4-layer-shell`; also uses `wl-clipboard` and `curl`. The windows card needs
 Hyprland 0.53 or later.
 
@@ -65,9 +67,14 @@ card in focus, loosely: letters in order, words in any order. `Enter` keeps what
 found, `n` and `N` go through it, and `Esc` drops it. A card is a type that
 implements `Card` (`deck/src/card.rs`), which is also where it takes part in search.
 
-It fetches the feeds (by default from Google News) and the weather (from
+News has a column for each feed, three to a page; `[` and `]` turn pages. `Enter`
+shows what the feed says of a story, with its picture, and again opens its page.
+`f` and `b` scroll it.
+
+It fetches the feeds (by default Bing's listings of Reuters and AP) and the weather (from
 open-meteo.com, for `place`, or else your time zone's main city) when opened, and
-at most every 10 to 15 minutes. Clipboard history stays in memory, and what password
+at most every 10 to 15 minutes. A story's picture comes from wherever its feed
+says, once you look at the story. Clipboard history stays in memory, and what password
 managers mark as sensitive is left out.
 
 Split out of my dotfiles, which hold the service, key bindings and menu.

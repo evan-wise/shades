@@ -7,6 +7,9 @@
 //!     hold on|off|toggle        stay on the current shader, or resume cycling
 //!     load PATH                 add a shader file, or replace the one of its name
 //!     pause on|off|toggle       stop the animation, or resume it
+//!     rest SECONDS              stand still at once, for that long at most; 0 ends it.
+//!                               For something that covers the wallpaper: apart from
+//!                               `pause`, and over by itself if the asker dies
 //!     night on|off|toggle       warmer colors after dark
 //!     red on|off|toggle         a red screen, which keeps eyes adapted to the dark
 //!
@@ -23,6 +26,9 @@ use std::time::Duration;
 /// Longest request: a verb and a path (PATH_MAX).
 const REQUEST_MAX: u64 = 4096 + 16;
 
+/// Longest rest, in seconds. Who wants more asks again.
+const REST_MAX: u64 = 60;
+
 #[derive(Debug, PartialEq)]
 pub enum Request<'a> {
     Status,
@@ -30,6 +36,7 @@ pub enum Request<'a> {
     Load(&'a Path),
     Hold(Switch),
     Pause(Switch),
+    Rest(Duration),
     Night(Switch),
     Red(Switch),
 }
@@ -71,6 +78,9 @@ pub fn parse(line: &str) -> Option<Request<'_>> {
         ("load", path) if path.starts_with('/') => Some(Request::Load(Path::new(path))),
         ("hold", word) => Switch::parse(word).map(Request::Hold),
         ("pause", word) => Switch::parse(word).map(Request::Pause),
+        ("rest", seconds) => {
+            seconds.parse().ok().filter(|s| *s <= REST_MAX).map(|s| Request::Rest(Duration::from_secs(s)))
+        }
         ("night", word) => Switch::parse(word).map(Request::Night),
         ("red", word) => Switch::parse(word).map(Request::Red),
         _ => None,
@@ -149,6 +159,9 @@ mod tests {
         assert_eq!(parse("pause toggle"), Some(Request::Pause(Switch::Toggle)));
         assert_eq!(parse("load /a b/c.frag"), Some(Request::Load(Path::new("/a b/c.frag"))));
         assert_eq!(parse("load c.frag"), None);
+        assert_eq!(parse("rest 12"), Some(Request::Rest(Duration::from_secs(12))));
+        assert_eq!(parse("rest 3600"), None);
+        assert_eq!(parse("rest -1"), None);
         assert_eq!(parse("night"), None);
         assert_eq!(parse("show"), None);
         assert_eq!(parse("hold maybe"), None);
