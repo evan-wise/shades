@@ -1,92 +1,25 @@
 //! The overlay itself: its window, the cards in their columns, and the keys.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use gtk4::prelude::*;
-use gtk4::{gdk, glib};
+use gtk4::{cairo, gdk, glib};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
+use crate::card::{label, After, Card, Item, Items};
 use crate::clipboard::Clipboard;
 use crate::clock::Clock;
 use crate::config::{expand, folder, Config, Kind};
+use crate::flight::{Flyer, Rect};
 use crate::news::News;
-use crate::settings::{self, Settings};
+use crate::query::Query;
+use crate::settings::Settings;
+use crate::stage::Stage;
 use crate::windows::Windows;
 use crate::Result;
 
-const HELP: &str = "h j k l  move     g G  first, last     Tab  next card     Enter  open     i  edit     d d  close or forget     r  refresh     q  quit";
-
-/// Something that can be selected and acted on.
-pub struct Item {
-    widget: gtk4::Widget,
-    /// Says whether the deck should close after.
-    act: Box<dyn Fn() -> bool>,
-    select: Option<Box<dyn Fn()>>,
-    delete: Option<Box<dyn Fn()>>,
-    editable: bool,
-}
-
-impl Item {
-    pub fn new(widget: &impl IsA<gtk4::Widget>, act: impl Fn() -> bool + 'static) -> Self {
-        Item { widget: widget.clone().upcast(), act: Box::new(act), select: None, delete: None, editable: false }
-    }
-
-    pub fn on_select(mut self, f: impl Fn() + 'static) -> Self {
-        self.select = Some(Box::new(f));
-        self
-    }
-
-    pub fn on_delete(mut self, f: impl Fn() + 'static) -> Self {
-        self.delete = Some(Box::new(f));
-        self
-    }
-
-    pub fn editable(mut self) -> Self {
-        self.editable = true;
-        self
-    }
-}
-
-/// One card's items, in order.
-#[derive(Default)]
-pub struct Items(RefCell<Vec<Rc<Item>>>);
-
-impl Items {
-    pub fn add(&self, item: Item) {
-        self.0.borrow_mut().push(Rc::new(item));
-    }
-}
-
-/// A card's frame: a column with a heading, unless that is empty.
-pub fn card(name: &str, heading: &str) -> gtk4::Box {
-    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-    root.set_widget_name(name);
-    root.add_css_class("card");
-    if !heading.is_empty() {
-        root.append(&label(heading, "heading"));
-    }
-    root
-}
-
-/// Text on one line, cut short where there is no room. Never read as markup,
-/// since much of it comes from elsewhere.
-pub fn label(text: &str, class: &str) -> gtk4::Label {
-    let label = gtk4::Label::builder().label(text).xalign(0.0).ellipsize(gtk4::pango::EllipsizeMode::End).build();
-    if matches!(class, "chip" | "time" | "age" | "feed" | "workspace" | "heading") {
-        label.set_ellipsize(gtk4::pango::EllipsizeMode::None);
-    }
-    label.add_css_class(class);
-    label
-}
-
-struct Cards {
-    windows: Option<Rc<Windows>>,
-    clipboard: Option<Rc<Clipboard>>,
-    news: Option<Rc<News>>,
-    clock: Option<Rc<Clock>>,
-    settings: Option<Rc<Settings>>,
-}
+const HINTS: &str = "hjkl move  Tab card  ↵ open  r refresh  q quit";
 
 /// What the keys do.
 #[derive(Clone, Copy, PartialEq)]
@@ -94,59 +27,147 @@ enum Mode {
     Normal,
     /// The first key of a two-key command has been pressed.
     Pending(char),
+    /// Typing into a card's editor.
     Insert,
+    /// Typing what to look for.
+    Search,
+}
+
+/// A card in its place.
+struct Slot {
+    kind: Kind,
+    card: Rc<dyn Card>,
+    items: Items,
+    /// The item to come back to.
+    last: Cell<usize>,
+    query: RefCell<Query>,
+}
+
+/// Where the keys go: a card, and one of its items if it has any.
+type At = (usize, usize);
+
+/// The line at the bottom, as in vim and tmux.
+struct Line {
+    root: gtk4::Box,
+    mode: gtk4::Label,
+    prompt: gtk4::Box,
+    query: gtk4::Text,
+    hints: gtk4::Label,
+}
+
+impl Line {
+    fn new() -> Self {
+        let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        root.add_css_class("status");
+        let (mode, hints) = (label("", "mode"), label("", "hints"));
+        let prompt = gtk4::Box::builder().visible(false).hexpand(true).build();
+        prompt.add_css_class("prompt");
+        let query = gtk4::Text::builder().hexpand(true).build();
+        prompt.append(&label("/", "slash"));
+        prompt.append(&query);
+        root.append(&mode);
+        root.append(&prompt);
+        root.append(&hints);
+        Line { root, mode, prompt, query, hints }
+    }
+
+    fn show(&self, mode: Mode, card: &dyn Card) {
+        let (word, hints) = match mode {
+            Mode::Insert => ("INSERT", "Esc keep and leave".into()),
+            Mode::Search => ("SEARCH", "↵ done  ^n ^p next, previous  Esc drop".into()),
+            _ => {
+                let search = if card.searchable() { "/ search" } else { "" };
+                let all = [HINTS, search, card.hints()].into_iter().filter(|h| !h.is_empty());
+                ("NORMAL", all.collect::<Vec<_>>().join("  "))
+            }
+        };
+        self.mode.set_text(word);
+        self.mode.set_css_classes(&["mode", &word.to_lowercase()]);
+        self.hints.set_text(&hints);
+        self.prompt.set_visible(mode == Mode::Search);
+    }
 }
 
 pub struct Deck {
-    /// There while the deck is open. Each opening makes a new one: GTK does not
-    /// get the keyboard back for a layer surface that was hidden and shown again.
+    me: Weak<Self>,
+    /// There while the deck is open or on its way out. Each opening makes a new
+    /// one: GTK does not get the keyboard back for a layer surface that was hidden
+    /// and shown again.
     window: RefCell<Option<gtk4::Window>>,
-    /// What the window holds.
-    page: gtk4::Box,
-    cards: Cards,
-    /// Every card with its items, in the order of the columns.
-    items: Vec<(Kind, Items)>,
-    /// Card and item.
-    at: Cell<Option<(usize, usize)>>,
+    open: Cell<bool>,
+    stage: Rc<Stage>,
+    slots: Vec<Slot>,
+    /// Hears of new texts while the deck is closed, too.
+    clipboard: Option<Rc<Clipboard>>,
+    line: Line,
+    at: Cell<At>,
+    /// The item that looks selected.
+    chosen: RefCell<Option<Rc<Item>>>,
     mode: Cell<Mode>,
+    /// Where the pointer was last seen.
+    pointer: Cell<Option<(f64, f64)>>,
 }
 
 impl Deck {
     pub fn build(config: &Config) -> Result<Rc<Self>> {
         style(config)?;
-        let mut cards = Cards { windows: None, clipboard: None, news: None, clock: None, settings: None };
-        let mut items = Vec::new();
-        let grid = gtk4::Grid::builder().column_homogeneous(true).vexpand(true).hexpand(true).build();
+        let (mut slots, mut flyers, mut clipboard) = (Vec::<Slot>::new(), Vec::new(), None);
+        let grid = gtk4::Grid::builder().column_homogeneous(true).column_spacing(28).vexpand(true).hexpand(true).build();
         grid.add_css_class("columns");
         let mut left = 0;
         for column in &config.columns {
-            let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            let stack = gtk4::Box::new(gtk4::Orientation::Vertical, 26);
             for &kind in &column.cards {
-                if items.iter().any(|(k, _)| *k == kind) {
+                if slots.iter().any(|s| s.kind == kind) {
                     return Err(format!("the {kind:?} card is listed twice").to_lowercase().into());
                 }
-                items.push((kind, Items::default()));
-                stack.append(&match kind {
-                    Kind::Windows => cards.windows.insert(Windows::new()).root.clone(),
-                    Kind::Clipboard => cards.clipboard.insert(Clipboard::new(config.clips)).root.clone(),
-                    Kind::News => cards.news.insert(News::new(config.feeds.clone(), config.headlines)).root.clone(),
-                    Kind::Clock => cards.clock.insert(Clock::new(config)).root.clone(),
-                    Kind::Settings => cards.settings.insert(Settings::new()).root.clone(),
-                });
+                let card: Rc<dyn Card> = match kind {
+                    Kind::Windows => Windows::new(),
+                    Kind::Clipboard => clipboard.insert(Clipboard::new(config.clips)).clone(),
+                    Kind::News => News::new(config.feeds.clone(), config.headlines),
+                    Kind::Clock => Clock::new(config),
+                    Kind::Settings => Settings::new(),
+                };
+                let flyer = Flyer::new(&card.frame().root);
+                stack.append(&flyer);
+                flyers.push(flyer);
+                card.frame().set_number(slots.len() + 1);
+                slots.push(Slot { kind, card, items: Items::default(), last: Cell::new(0), query: RefCell::default() });
             }
             grid.attach(&stack, left, 0, column.width, 1);
             left += column.width;
         }
+        if slots.is_empty() {
+            return Err("no cards are listed".into());
+        }
+        let line = Line::new();
         let page = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         page.append(&grid);
-        let help = label(HELP, "help");
-        help.set_halign(gtk4::Align::Center);
-        page.append(&help);
-        let (at, mode) = (Cell::new(None), Cell::new(Mode::Normal));
-        Ok(Rc::new(Deck { window: RefCell::new(None), page, cards, items, at, mode }))
+        page.append(&line.root);
+        let stage = Stage::new(&page, line.root.upcast_ref(), flyers);
+        let deck = Rc::new_cyclic(|me| Deck {
+            me: me.clone(),
+            window: RefCell::new(None),
+            open: Cell::new(false),
+            stage,
+            slots,
+            clipboard,
+            line,
+            at: Cell::new((0, 0)),
+            chosen: RefCell::new(None),
+            mode: Cell::new(Mode::Normal),
+            pointer: Cell::new(None),
+        });
+        let me = deck.me.clone();
+        deck.line.query.connect_changed(move |text| {
+            if let Some(me) = me.upgrade().filter(|me| me.mode.get() == Mode::Search) {
+                me.search(&text.text());
+            }
+        });
+        Ok(deck)
     }
 
-    fn make_window(self: &Rc<Self>) -> gtk4::Window {
+    fn make_window(&self) -> gtk4::Window {
         let window = gtk4::Window::new();
         window.add_css_class("deck");
         window.init_layer_shell();
@@ -157,12 +178,12 @@ impl Deck {
         for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
             window.set_anchor(edge, true);
         }
-        window.set_child(Some(&self.page));
+        window.set_child(Some(&self.stage.root));
 
         let keys = gtk4::EventControllerKey::new();
-        // Before the focused widget, so that only insert mode types.
+        // Before the focused widget, so that only insert and search mode type.
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        let me = Rc::downgrade(self);
+        let me = self.me.clone();
         keys.connect_key_pressed(move |_, key, _, modifiers| match me.upgrade() {
             Some(me) => me.key(key, modifiers),
             None => glib::Propagation::Proceed,
@@ -171,171 +192,219 @@ impl Deck {
 
         let click = gtk4::GestureClick::new();
         click.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        let me = Rc::downgrade(self);
+        let me = self.me.clone();
         click.connect_released(move |_, _, x, y| {
             if let Some(me) = me.upgrade() {
                 me.click(x, y);
             }
         });
         window.add_controller(click);
+
+        let pointer = gtk4::EventControllerMotion::new();
+        pointer.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let me = self.me.clone();
+        pointer.connect_motion(move |_, x, y| {
+            if let Some(me) = me.upgrade() {
+                me.hover(x, y);
+            }
+        });
+        window.add_controller(pointer);
         window
     }
 
-    pub fn is_open(&self) -> bool {
-        self.window.borrow().is_some()
-    }
-
-    pub fn toggle(self: &Rc<Self>) {
-        if self.is_open() {
+    pub fn toggle(&self) {
+        if self.open.get() {
             self.close();
         } else {
             self.open();
         }
     }
 
-    pub fn open(self: &Rc<Self>) {
-        if self.is_open() {
+    pub fn open(&self) {
+        if self.open.get() {
             return;
         }
+        // One still on its way out turns around, in a window that has the keyboard.
+        self.tear_down();
+        self.open.set(true);
         self.mode.set(Mode::Normal);
-        self.at.set(None);
-        for (kind, _) in &self.items {
-            self.fill(*kind);
+        self.pointer.set(None);
+        for (i, slot) in self.slots.iter().enumerate() {
+            slot.query.take();
+            slot.last.set(0);
+            slot.card.clone().load();
+            slot.last.set(self.draw(i));
         }
-        if let Some(clock) = &self.cards.clock {
-            clock.start();
-        }
+        let first = self.slots.iter().position(|s| s.items.len() > 0).unwrap_or(0);
+        self.stage.enter();
         let window = self.make_window();
         window.present();
         self.window.replace(Some(window));
-        // The window before this one is the likeliest to be wanted.
-        let first = self.items.iter().position(|(_, items)| !items.0.borrow().is_empty());
-        if let Some(card) = first {
-            let other = self.items[card].0 == Kind::Windows && self.items[card].1 .0.borrow().len() > 1;
-            let index = if other { self.previous_window(card) } else { 0 };
-            self.select(card, index);
-        }
+        self.select(first, self.slots[first].last.get());
         self.refresh(false);
     }
 
-    /// The first window that isn't the focused one.
-    fn previous_window(&self, card: usize) -> usize {
-        self.items[card].1 .0.borrow().iter().position(|i| !i.widget.has_css_class("current")).unwrap_or(0)
+    pub fn close(&self) {
+        self.close_then(Box::new(|| {}));
     }
 
-    pub fn close(&self) {
+    fn close_then(&self, then: Box<dyn FnOnce()>) {
+        if !self.open.replace(false) {
+            return;
+        }
         if self.mode.get() == Mode::Insert {
             self.leave_insert();
         }
+        self.mode.set(Mode::Normal);
+        let Some(window) = self.window.borrow().clone() else { return };
+        // The keyboard and the pointer are free at once; only the picture lingers.
+        window.set_keyboard_mode(KeyboardMode::None);
+        if let Some(surface) = window.surface() {
+            surface.set_input_region(Some(&cairo::Region::create()));
+        }
+        let me = self.me.clone();
+        self.stage.leave(then, move || {
+            if let Some(me) = me.upgrade().filter(|me| !me.open.get()) {
+                me.tear_down();
+            }
+        });
+    }
+
+    fn tear_down(&self) {
         let Some(window) = self.window.take() else { return };
         window.set_child(None::<&gtk4::Widget>);
         window.destroy();
-        if let Some(clock) = &self.cards.clock {
-            clock.stop();
+        self.chosen.take();
+        for slot in &self.slots {
+            slot.items.clear();
+            slot.card.closed();
         }
-        if let Some(windows) = &self.cards.windows {
-            windows.clear();
-        }
-        for (_, items) in &self.items {
-            items.0.borrow_mut().clear();
-        }
-        self.at.set(None);
     }
 
     /// New clipboard text.
     pub fn clip(&self, text: String) {
-        let Some(clipboard) = &self.cards.clipboard else { return };
+        let Some(clipboard) = &self.clipboard else { return };
         clipboard.add(&text);
         // Not under the hands of someone who is editing.
-        if self.is_open() && self.mode.get() != Mode::Insert {
-            self.fill(Kind::Clipboard);
-        }
-    }
-
-    fn refresh(self: &Rc<Self>, force: bool) {
-        if let Some(news) = &self.cards.news {
-            let me = Rc::downgrade(self);
-            news.refresh(force, move || {
-                if let Some(me) = me.upgrade().filter(|me| me.is_open()) {
-                    me.fill(Kind::News);
-                }
-            });
-        }
-        if let Some(clock) = &self.cards.clock {
-            clock.refresh(force, settings::ask("status").ok().and_then(|s| s.place));
-        }
-    }
-
-    /// Fills one card anew, keeping the selection in it where it was.
-    fn fill(&self, kind: Kind) {
-        let Some(card) = self.items.iter().position(|(k, _)| *k == kind) else { return };
-        let items = &self.items[card].1;
-        items.0.borrow_mut().clear();
-        let cards = &self.cards;
-        match kind {
-            Kind::Windows => cards.windows.iter().for_each(|c| c.fill(items)),
-            Kind::Clipboard => cards.clipboard.iter().for_each(|c| c.fill(items)),
-            Kind::News => cards.news.iter().for_each(|c| c.fill(items)),
-            Kind::Settings => cards.settings.iter().for_each(|c| c.fill(items, &settings::ask("status"))),
-            Kind::Clock => {}
-        }
-        if let Some((_, index)) = self.at.get().filter(|(c, _)| *c == card) {
-            let count = items.0.borrow().len();
-            self.at.set(None);
-            if count > 0 {
-                self.select(card, index.min(count - 1));
-            } else if let Some(other) = (0..self.items.len()).find(|&c| !self.items[c].1 .0.borrow().is_empty()) {
-                self.select(other, 0);
+        if self.open.get() && self.mode.get() != Mode::Insert {
+            if let Some(card) = self.slots.iter().position(|s| s.kind == Kind::Clipboard) {
+                self.redraw(card);
             }
         }
     }
 
-    fn item(&self, (card, index): (usize, usize)) -> Option<Rc<Item>> {
-        self.items.get(card)?.1 .0.borrow().get(index).cloned()
+    fn refresh(&self, force: bool) {
+        for (i, slot) in self.slots.iter().enumerate() {
+            let me = self.me.clone();
+            slot.card.clone().refresh(
+                force,
+                Rc::new(move || {
+                    if let Some(me) = me.upgrade().filter(|me| me.open.get()) {
+                        me.redraw(i);
+                    }
+                }),
+            );
+        }
     }
 
+    /// Draws one card anew and returns its best item.
+    fn draw(&self, card: usize) -> usize {
+        let slot = &self.slots[card];
+        slot.items.clear();
+        let best = slot.card.clone().draw(&slot.items, &slot.query.borrow());
+        self.note(card);
+        best
+    }
+
+    /// Draws one card anew, keeping the selection in it where it was.
+    fn redraw(&self, card: usize) {
+        self.draw(card);
+        let last = self.slots[card].last.get().min(self.slots[card].items.len().saturating_sub(1));
+        self.slots[card].last.set(last);
+        if self.at.get().0 == card {
+            self.select(card, last);
+        }
+    }
+
+    fn reload(&self, card: usize) {
+        self.slots[card].card.clone().load();
+        self.redraw(card);
+    }
+
+    fn slot(&self) -> &Slot {
+        &self.slots[self.at.get().0]
+    }
+
+    fn item(&self) -> Option<Rc<Item>> {
+        self.slot().items.get(self.at.get().1)
+    }
+
+    /// Gives a card the focus, and one of its items if it has that many.
     fn select(&self, card: usize, index: usize) {
-        let Some(item) = self.item((card, index)) else { return };
-        if let Some(old) = self.at.replace(Some((card, index))).and_then(|at| self.item(at)) {
-            old.widget.remove_css_class("selected");
-        }
-        item.widget.add_css_class("selected");
-        for (i, (kind, _)) in self.items.iter().enumerate() {
-            if let Some(root) = self.root(*kind) {
-                if i == card { root.add_css_class("active") } else { root.remove_css_class("active") }
-            }
-        }
-        if let Some(select) = &item.select {
-            select();
-        }
+        self.point(card, index);
+        let Some(item) = self.item() else { return };
         // Scrolls it into view, where its card scrolls.
         if let Some(view) = item.widget.ancestor(gtk4::Viewport::static_type()).and_downcast::<gtk4::Viewport>() {
             view.scroll_to(&item.widget, None);
         }
     }
 
-    fn root(&self, kind: Kind) -> Option<&gtk4::Box> {
-        let c = &self.cards;
-        match kind {
-            Kind::Windows => c.windows.as_ref().map(|c| &c.root),
-            Kind::Clipboard => c.clipboard.as_ref().map(|c| &c.root),
-            Kind::News => c.news.as_ref().map(|c| &c.root),
-            Kind::Clock => c.clock.as_ref().map(|c| &c.root),
-            Kind::Settings => c.settings.as_ref().map(|c| &c.root),
+    /// The same, leaving the scrolling alone: for the pointer, which would end up
+    /// on something else.
+    fn point(&self, card: usize, index: usize) {
+        self.at.set((card, index));
+        self.slots[card].last.set(index);
+        self.stage.focus(card);
+        for (i, slot) in self.slots.iter().enumerate() {
+            let root = &slot.card.frame().root;
+            if i == card { root.add_css_class("active") } else { root.remove_css_class("active") }
         }
+        let item = self.item();
+        if let Some(old) = self.chosen.replace(item.clone()) {
+            old.widget.remove_css_class("selected");
+        }
+        if let Some(item) = item {
+            item.widget.add_css_class("selected");
+            if let Some(select) = &item.select {
+                select();
+            }
+        }
+        self.note(card);
+        self.show_line();
     }
 
-    /// Selects the nearest item in a direction: in this card, or else in others.
+    fn show_line(&self) {
+        self.line.show(self.mode.get(), &*self.slot().card);
+    }
+
+    /// Says in a card's title bar what is looked for and which item is selected.
+    fn note(&self, card: usize) {
+        let slot = &self.slots[card];
+        let (query, count) = (slot.query.borrow(), slot.items.len());
+        let mut parts = Vec::new();
+        if !query.is_empty() {
+            parts.push(format!("/{}", query.text()));
+        }
+        if count > 0 {
+            parts.push(format!("{}/{count}", slot.last.get().min(count - 1) + 1));
+        } else if !query.is_empty() {
+            parts.push("none".into());
+        }
+        slot.card.frame().set_note(&parts.join("  "));
+    }
+
+    /// Selects the nearest item in a direction: in this card, or else in others. A
+    /// card without items counts as one.
     fn go(&self, direction: Direction) {
-        let Some(at) = self.at.get() else { return };
-        let Some(from) = self.item(at).and_then(|i| self.place(&i.widget)) else { return };
+        let at = self.at.get();
+        let Some(from) = self.place(at) else { return };
         let nearest = |here: bool| {
-            let mut best: Option<(f32, (usize, usize))> = None;
-            for (card, (_, items)) in self.items.iter().enumerate().filter(|(card, _)| (*card == at.0) == here) {
-                for (index, item) in items.0.borrow().iter().enumerate().filter(|(i, _)| (card, *i) != at) {
-                    let cost = self.place(&item.widget).and_then(|to| direction.cost(from, to));
+            let mut best: Option<(f32, At)> = None;
+            for (card, slot) in self.slots.iter().enumerate().filter(|(card, _)| (*card == at.0) == here) {
+                for to in (0..slot.items.len().max(1)).map(|index| (card, index)).filter(|to| *to != at) {
+                    let cost = self.place(to).and_then(|place| direction.cost(from, place));
                     if let Some(cost) = cost.filter(|c| best.is_none_or(|(b, _)| *c < b)) {
-                        best = Some((cost, (card, index)));
+                        best = Some((cost, to));
                     }
                 }
             }
@@ -346,79 +415,156 @@ impl Deck {
         }
     }
 
-    /// Where a widget is on screen; None if it isn't shown.
-    fn place(&self, widget: &gtk4::Widget) -> Option<Rect> {
-        let b = widget.compute_bounds(&self.page).filter(|_| widget.is_mapped())?;
-        Some(Rect { x: b.x(), y: b.y(), w: b.width(), h: b.height() })
+    /// Where an item is on screen once its card has flown in, or a card that has
+    /// none; None if it isn't shown.
+    fn place(&self, (card, index): At) -> Option<Rect> {
+        let home = self.stage.place(card)?;
+        let Some(item) = self.slots[card].items.get(index) else { return Some(home) };
+        let b = item.widget.compute_bounds(&self.slots[card].card.frame().root).filter(|_| item.widget.is_mapped())?;
+        Some(Rect { x: home.x + b.x(), y: home.y + b.y(), w: b.width(), h: b.height() })
     }
 
-    fn next_card(&self, step: usize) {
-        let (count, from) = (self.items.len(), self.at.get().map_or(0, |a| a.0));
-        let filled = (1..=count).map(|i| (from + i * step) % count).find(|&c| !self.items[c].1 .0.borrow().is_empty());
-        if let Some(card) = filled {
-            self.select(card, 0);
+    fn go_to_card(&self, card: usize) {
+        if let Some(slot) = self.slots.get(card) {
+            self.select(card, slot.last.get());
         }
     }
 
-    fn act(self: &Rc<Self>) {
-        let Some(item) = self.at.get().and_then(|at| self.item(at)) else { return };
-        if (item.act)() {
-            self.close();
-        } else {
-            self.fill(Kind::Settings);
+    /// Moves within the card, around its ends.
+    fn step(&self, by: isize) {
+        let ((card, index), count) = (self.at.get(), self.slot().items.len() as isize);
+        if count > 0 {
+            self.select(card, (index as isize + by).rem_euclid(count) as usize);
+        }
+    }
+
+    fn act(&self) {
+        let Some(item) = self.item() else { return };
+        match (item.act)() {
+            After::Close => self.close(),
+            After::CloseThen(then) => self.close_then(then),
+            After::Stay => self.reload(self.at.get().0),
         }
     }
 
     fn delete(&self) {
-        let Some(at) = self.at.get() else { return };
-        let Some(item) = self.item(at) else { return };
-        let Some(delete) = &item.delete else { return };
-        delete();
-        let kind = self.items[at.0].0;
-        if kind == Kind::Windows {
-            // It may take a while to close, or ask to save: it is only hidden here.
-            self.at.set(None);
-            self.items[at.0].1 .0.borrow_mut().remove(at.1);
-            let left = self.items[at.0].1 .0.borrow().len();
-            if left > 0 { self.select(at.0, at.1.min(left - 1)) } else { self.next_card(1) }
-        } else {
-            self.fill(kind);
+        if let Some(delete) = self.item().as_ref().and_then(|i| i.delete.as_ref()) {
+            delete();
+            self.redraw(self.at.get().0);
+        }
+    }
+
+    fn set_mode(&self, mode: Mode) {
+        self.mode.set(mode);
+        self.show_line();
+    }
+
+    fn insert(&self) {
+        if let Some(editor) = self.slot().card.editor().filter(|_| self.item().is_some()) {
+            self.set_mode(Mode::Insert);
+            editor.enter();
         }
     }
 
     fn leave_insert(&self) {
-        self.mode.set(Mode::Normal);
-        if let Some(clipboard) = &self.cards.clipboard {
-            clipboard.leave();
-            self.at.set(self.at.get().map(|(card, _)| (card, 0))); // edited text goes first
-            self.fill(Kind::Clipboard);
+        self.set_mode(Mode::Normal);
+        let (card, _) = self.at.get();
+        if let Some(editor) = self.slots[card].card.editor() {
+            editor.leave();
+            self.slots[card].last.set(0); // edited text goes first
+            self.redraw(card);
+        }
+        self.drop_focus();
+    }
+
+    /// Takes the typing away from whatever has it.
+    fn drop_focus(&self) {
+        if let Some(window) = &*self.window.borrow() {
+            gtk4::prelude::GtkWindowExt::set_focus(window, None::<&gtk4::Widget>);
         }
     }
 
-    fn key(self: &Rc<Self>, key: gdk::Key, modifiers: gdk::ModifierType) -> glib::Propagation {
+    fn start_search(&self) {
+        if !self.slot().card.searchable() {
+            return;
+        }
+        // As in vim, each search starts afresh.
+        self.line.query.set_text("");
+        self.set_mode(Mode::Search);
+        self.search("");
+        self.line.query.grab_focus();
+    }
+
+    fn search(&self, text: &str) {
+        let (card, _) = self.at.get();
+        self.slots[card].query.replace(Query::new(text));
+        let best = self.draw(card);
+        self.select(card, best);
+    }
+
+    fn leave_search(&self, keep: bool) {
+        self.set_mode(Mode::Normal);
+        self.drop_focus();
+        if !keep {
+            self.search("");
+        }
+    }
+
+    fn key(&self, key: gdk::Key, modifiers: gdk::ModifierType) -> glib::Propagation {
         let control = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
         let escape = key == gdk::Key::Escape || (control && key == gdk::Key::bracketleft);
         let mode = self.mode.get();
-        if mode == Mode::Insert {
-            if escape {
-                self.leave_insert();
-                return glib::Propagation::Stop;
-            }
-            return glib::Propagation::Proceed;
-        }
-        // A modifier by itself is not the second key of a pair.
-        let Some(c) = command(key) else { return glib::Propagation::Stop };
-        self.mode.set(Mode::Normal);
-        if escape {
-            self.close();
+        if !self.open.get() {
             return glib::Propagation::Stop;
+        }
+        match mode {
+            Mode::Insert if escape => self.leave_insert(),
+            Mode::Insert => return glib::Propagation::Proceed,
+            Mode::Search => return self.search_key(key, control, escape),
+            _ => self.command(mode, key, modifiers, escape),
+        }
+        glib::Propagation::Stop
+    }
+
+    fn search_key(&self, key: gdk::Key, control: bool, escape: bool) -> glib::Propagation {
+        use gdk::Key;
+        let text = &self.line.query;
+        match key {
+            _ if escape => self.leave_search(false),
+            Key::Return | Key::KP_Enter => self.leave_search(true),
+            Key::BackSpace if text.text().is_empty() => self.leave_search(false),
+            Key::Down | Key::Tab => self.step(1),
+            Key::Up | Key::ISO_Left_Tab => self.step(-1),
+            Key::n | Key::j if control => self.step(1),
+            Key::p | Key::k if control => self.step(-1),
+            Key::u if control => text.set_text(""),
+            Key::w if control => {
+                let all = text.text();
+                let rest = all.trim_end().rfind(' ').map_or("", |i| &all[..=i]);
+                text.set_text(rest);
+                text.set_position(-1);
+            }
+            _ => return glib::Propagation::Proceed,
+        }
+        glib::Propagation::Stop
+    }
+
+    fn command(&self, mode: Mode, key: gdk::Key, modifiers: gdk::ModifierType, escape: bool) {
+        let control = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
+        // A modifier by itself is not the second key of a pair.
+        let Some(c) = command(key) else { return };
+        self.mode.set(Mode::Normal);
+        let (card, _) = self.at.get();
+        let searched = !self.slot().query.borrow().is_empty();
+        if escape {
+            // First what was searched for, then the deck.
+            return if searched { self.search("") } else { self.close() };
         }
         if control && c != 'd' && c != 'u' || modifiers.intersects(gdk::ModifierType::SUPER_MASK | gdk::ModifierType::ALT_MASK) {
-            return glib::Propagation::Stop;
+            return;
         }
-        let card = self.at.get().map(|a| a.0);
         match (mode, c) {
-            (Mode::Pending('g'), 'g') => card.into_iter().for_each(|card| self.select(card, 0)),
+            (Mode::Pending('g'), 'g') => self.select(card, 0),
             (Mode::Pending('d'), 'd') => self.delete(),
             (_, 'd') if control => (0..5).for_each(|_| self.go(Direction::Down)),
             (_, 'u') if control => (0..5).for_each(|_| self.go(Direction::Up)),
@@ -427,76 +573,89 @@ impl Deck {
             (_, 'j') => self.go(Direction::Down),
             (_, 'k') => self.go(Direction::Up),
             (_, 'l') => self.go(Direction::Right),
-            (_, 'G') => {
-                if let Some(card) = card {
-                    let last = self.items[card].1 .0.borrow().len().saturating_sub(1);
-                    self.select(card, last);
-                }
-            }
-            (_, '\t') => self.next_card(1),
-            (_, '\u{b}') => self.next_card(self.items.len() - 1),
-            (_, '1'..='9') => {
-                let card = c as usize - '1' as usize;
-                if card < self.items.len() {
-                    self.select(card, 0);
-                }
-            }
+            (_, 'G') => self.select(card, self.slot().items.len().saturating_sub(1)),
+            (_, 'n') if searched => self.step(1),
+            (_, 'N') if searched => self.step(-1),
+            (_, '/') => self.start_search(),
+            (_, '\t') => self.go_to_card((card + 1) % self.slots.len()),
+            (_, '\u{b}') => self.go_to_card((card + self.slots.len() - 1) % self.slots.len()),
+            (_, '1'..='9') => self.go_to_card(c as usize - '1' as usize),
             (_, '\n' | 'o' | 'y') => self.act(),
             (_, 'x') => self.delete(),
             (_, 'i' | 'a') => self.insert(),
             (_, 'r') => {
-                for (kind, _) in &self.items {
-                    self.fill(*kind);
+                for card in 0..self.slots.len() {
+                    self.reload(card);
                 }
                 self.refresh(true);
             }
             (_, 'q') => self.close(),
-            _ => {}
+            _ => {
+                if self.slot().card.clone().key(c) {
+                    self.reload(card);
+                }
+            }
         }
-        glib::Propagation::Stop
     }
 
-    fn insert(&self) {
-        let editable = self.at.get().and_then(|at| self.item(at)).is_some_and(|i| i.editable);
-        if let (true, Some(clipboard)) = (editable, &self.cards.clipboard) {
-            self.mode.set(Mode::Insert);
-            clipboard.edit();
+    /// The card at a point in the window, and the item if it is on one. None when
+    /// it is on neither.
+    fn under(&self, hit: &gtk4::Widget) -> Option<(usize, Option<usize>)> {
+        let inside = |w: &gtk4::Widget| hit == w || hit.is_ancestor(w);
+        let card = self.slots.iter().position(|s| inside(s.card.frame().root.upcast_ref()))?;
+        Some((card, self.slots[card].items.all().iter().position(|i| inside(&i.widget))))
+    }
+
+    fn pick(&self, x: f64, y: f64) -> Option<gtk4::Widget> {
+        self.window.borrow().as_ref()?.pick(x, y, gtk4::PickFlags::DEFAULT)
+    }
+
+    /// The pointer moves the focus, but only when it is itself moved: not when a
+    /// card flies in or scrolls beneath it.
+    fn hover(&self, x: f64, y: f64) {
+        let Some(before) = self.pointer.replace(Some((x, y))) else { return };
+        let still = (before.0 - x).abs() + (before.1 - y).abs() < 0.5;
+        if still || !self.open.get() || matches!(self.mode.get(), Mode::Insert | Mode::Search) {
+            return;
+        }
+        let Some((card, index)) = self.pick(x, y).and_then(|hit| self.under(&hit)) else { return };
+        let to = (card, index.unwrap_or_else(|| self.slots[card].last.get()));
+        if to != self.at.get() {
+            self.point(to.0, to.1);
         }
     }
 
     /// A click acts on an item, edits in the editor, and closes the deck when it
-    /// is on neither a card nor anything in one.
-    fn click(self: &Rc<Self>, x: f64, y: f64) {
-        let window = self.window.borrow().clone();
-        let Some(hit) = window.and_then(|w| w.pick(x, y, gtk4::PickFlags::DEFAULT)) else { return };
-        let inside = |w: &gtk4::Widget| hit == *w || hit.is_ancestor(w);
-        if let Some(clipboard) = &self.cards.clipboard {
-            if inside(clipboard.editor.upcast_ref()) {
+    /// is not on a card.
+    fn click(&self, x: f64, y: f64) {
+        let Some(hit) = self.pick(x, y).filter(|_| self.open.get()) else { return };
+        let under = self.under(&hit);
+        if let Some((card, _)) = under {
+            let editor = self.slots[card].card.editor().map(|e| e.widget().clone());
+            if editor.is_some_and(|e| hit == e || hit.is_ancestor(&e)) {
+                if self.mode.get() == Mode::Search {
+                    self.leave_search(true);
+                }
                 if self.mode.get() != Mode::Insert {
-                    if let Some(card) = self.items.iter().position(|(k, _)| *k == Kind::Clipboard) {
-                        if self.at.get().is_none_or(|a| a.0 != card) {
-                            self.select(card, 0);
-                        }
-                        self.insert();
-                    }
+                    self.point(card, self.slots[card].last.get());
+                    self.insert();
                 }
                 return;
             }
         }
-        if self.mode.get() == Mode::Insert {
-            self.leave_insert();
-            return;
+        match self.mode.get() {
+            Mode::Insert => return self.leave_insert(),
+            Mode::Search => self.leave_search(true),
+            _ => {}
         }
-        for (card, (_, items)) in self.items.iter().enumerate() {
-            let index = items.0.borrow().iter().position(|i| inside(&i.widget));
-            if let Some(index) = index {
-                self.select(card, index);
+        match under {
+            Some((card, Some(index))) => {
+                self.point(card, index);
                 self.act();
-                return;
             }
-        }
-        if !self.items.iter().filter_map(|(k, _)| self.root(*k)).any(|root| inside(root.upcast_ref())) {
-            self.close();
+            Some((card, None)) => self.point(card, self.slots[card].last.get()),
+            None if !hit.is_ancestor(&self.line.root) => self.close(),
+            None => {}
         }
     }
 }
@@ -520,14 +679,6 @@ fn command(key: gdk::Key) -> Option<char> {
         | Key::Super_R | Key::Caps_Lock | Key::ISO_Level3_Shift => return None,
         _ => key.to_unicode().unwrap_or('\0'),
     })
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Rect {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
 }
 
 #[derive(Clone, Copy, Debug)]

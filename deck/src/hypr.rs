@@ -40,8 +40,11 @@ impl Workspace {
         (number.is_none(), number.unwrap_or(0), &self.name)
     }
 
-    pub fn label(&self) -> &str {
-        self.name.strip_prefix("special:").unwrap_or(&self.name)
+    /// Its name, after the word when that is only a number.
+    pub fn heading(&self) -> String {
+        let name = self.name.strip_prefix("special:").unwrap_or(&self.name);
+        let number = name.bytes().all(|b| b.is_ascii_digit());
+        if number { format!("workspace {name}") } else { name.into() }
     }
 }
 
@@ -118,9 +121,9 @@ mod tests {
             {"address":"0x4","mapped":true,"class":"d","title":"","workspace":{"id":2,"name":"2"},"focusHistoryID":0},
             {"address":"0x5","mapped":false,"class":"e","title":"","workspace":{"id":1,"name":"1"}}]"#;
         let groups = group(serde_json::from_str(json).unwrap());
-        let seen: Vec<(&str, Vec<&str>)> =
-            groups.iter().map(|(w, c)| (w.label(), c.iter().map(|c| c.class.as_str()).collect())).collect();
-        assert_eq!(seen, [("2", vec!["d", "c"]), ("10", vec!["b"]), ("magic", vec!["a"])]);
+        let seen: Vec<(String, Vec<&str>)> =
+            groups.iter().map(|(w, c)| (w.heading(), c.iter().map(|c| c.class.as_str()).collect())).collect();
+        assert_eq!(seen, [("workspace 2".into(), vec!["d", "c"]), ("workspace 10".into(), vec!["b"]), ("magic".into(), vec!["a"])]);
     }
 
     #[test]

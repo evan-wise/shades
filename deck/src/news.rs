@@ -9,8 +9,9 @@ use gtk4::{gio, glib};
 use quick_xml::events::Event;
 
 use crate::config::Feed;
-use crate::deck::{card, label, Item, Items};
+use crate::card::{empty, label, marked, section, After, Card, Frame, Item, Items};
 use crate::net;
+use crate::query::Query;
 
 /// How old headlines may be before opening the deck fetches new ones.
 const STALE: Duration = Duration::from_secs(600);
@@ -26,7 +27,7 @@ struct Story {
 type Column = Result<Vec<Story>, String>;
 
 pub struct News {
-    pub root: gtk4::Box,
+    frame: Frame,
     body: gtk4::Box,
     feeds: Vec<Feed>,
     count: usize,
@@ -37,26 +38,34 @@ pub struct News {
 
 impl News {
     pub fn new(feeds: Vec<Feed>, count: usize) -> Rc<Self> {
-        let root = card("news", "NEWS");
+        let frame = Frame::new("news", "NEWS");
         let body = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        root.append(&gtk4::ScrolledWindow::builder()
+        frame.root.append(&gtk4::ScrolledWindow::builder()
             .child(&body)
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vexpand(true)
             .build());
         let got = RefCell::new(vec![None; feeds.len()]);
-        Rc::new(News { root, body, feeds, count, got, asked: Cell::new(None) })
+        Rc::new(News { frame, body, feeds, count, got, asked: Cell::new(None) })
+    }
+}
+
+impl Card for News {
+    fn frame(&self) -> &Frame {
+        &self.frame
     }
 
-    /// Fetches the feeds if they are stale or `force`d, and calls `done` as each
-    /// one answers.
-    pub fn refresh(self: &Rc<Self>, force: bool, done: impl Fn() + Clone + 'static) {
+    fn searchable(&self) -> bool {
+        true
+    }
+
+    fn refresh(self: Rc<Self>, force: bool, changed: Rc<dyn Fn()>) {
         if !force && self.asked.get().is_some_and(|t| t.elapsed() < STALE) {
             return;
         }
         self.asked.set(Some(Instant::now()));
         for (i, feed) in self.feeds.iter().enumerate() {
-            let (me, done, url) = (self.clone(), done.clone(), feed.url.clone());
+            let (me, changed, url) = (self.clone(), changed.clone(), feed.url.clone());
             glib::spawn_future_local(async move {
                 let answer = gio::spawn_blocking(move || {
                     let stories = parse(&net::get(&url)?);
@@ -73,39 +82,48 @@ impl News {
                     got[i] = Some(answer);
                 }
                 drop(got);
-                done();
+                changed();
             });
         }
     }
 
-    pub fn fill(&self, items: &Items) {
-        while let Some(child) = self.body.first_child() {
-            self.body.remove(&child);
-        }
+    /// A search goes through all that the feeds hold, not only what is shown.
+    fn draw(self: Rc<Self>, items: &Items, query: &Query) -> usize {
+        empty(&self.body);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let mut best = (0, i32::MIN);
         for (feed, got) in self.feeds.iter().zip(self.got.borrow().iter()) {
-            self.body.append(&label(&feed.name, "feed"));
-            match got {
-                None => self.body.append(&label("Fetching…", "dim")),
-                Some(Err(e)) => self.body.append(&label(e, "dim")),
-                Some(Ok(stories)) => {
-                    for story in stories.iter().take(self.count) {
-                        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-                        row.add_css_class("row");
-                        let title = label(&story.title, "headline");
-                        title.set_hexpand(true);
-                        row.append(&title);
-                        row.append(&label(&age(now - story.at, story.at), "age"));
-                        self.body.append(&row);
-                        let link = story.link.clone();
-                        items.add(Item::new(&row, move || {
-                            net::browse(&link);
-                            true
-                        }));
-                    }
+            self.body.append(&section(&feed.name));
+            let stories = match got {
+                None => {
+                    self.body.append(&label("Fetching…", "dim"));
+                    continue;
                 }
+                Some(Err(e)) => {
+                    self.body.append(&label(e, "dim"));
+                    continue;
+                }
+                Some(Ok(stories)) => query.rank(stories, |s| s.title.clone()),
+            };
+            for (story, hit) in stories.into_iter().take(self.count) {
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                row.add_css_class("row");
+                let title = marked(&story.title, "headline", &hit);
+                title.set_hexpand(true);
+                row.append(&title);
+                row.append(&label(&age(now - story.at, story.at), "age"));
+                self.body.append(&row);
+                if hit.score > best.1 {
+                    best = (items.len(), hit.score);
+                }
+                let link = story.link.clone();
+                items.add(Item::new(&row, move || {
+                    let link = link.clone();
+                    After::CloseThen(Box::new(move || net::browse(&link)))
+                }));
             }
         }
+        best.0
     }
 }
 

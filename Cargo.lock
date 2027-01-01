@@ -792,8 +792,10 @@ name = "shades-deck"
 version = "0.1.0"
 dependencies = [
  "glib-unix",
+ "glow",
  "gtk4",
  "gtk4-layer-shell",
+ "khronos-egl",
  "nix",
  "quick-xml",
  "serde",

@@ -8,6 +8,8 @@ description = "A full-screen overlay of glassy cards for shades: windows, clipbo
 gtk4 = { version = "0.11", features = ["v4_16"] }
 gtk4-layer-shell = "0.9"
 glib-unix = "0.22"
+glow = "0.16"
+khronos-egl = { version = "6", features = ["dynamic"] }
 nix = { version = "0.29", features = ["fs", "mman"] }
 quick-xml = "0.41"
 serde = { version = "1", features = ["derive"] }

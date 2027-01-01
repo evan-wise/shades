@@ -4,21 +4,27 @@
 //! has a history. While closed it does nothing but note new clipboard text.
 //! `shades-deck toggle` (bound to a key) talks to it over a socket.
 //!
-//! Each card fills itself when the deck opens and hands over its `Item`s, the
-//! things that can be selected. Moving among them, within a card and from one to
-//! the next, is the same everywhere and goes by where they are on screen
-//! (`deck.rs`).
+//! A card (`card.rs`) draws itself when the deck opens and hands over its `Item`s,
+//! the things that can be selected. Moving among them goes by where they are on
+//! screen, and is the same everywhere, as is searching (`deck.rs`). `stage.rs`
+//! moves the cards and `glass.rs` draws what is behind them.
 
 mod capture;
+mod card;
 mod clipboard;
 mod clock;
 mod config;
 mod deck;
+mod digits;
+mod flight;
+mod glass;
 mod hypr;
 mod net;
 mod news;
+mod query;
 mod settings;
 mod socket;
+mod stage;
 mod windows;
 
 use gtk4::glib;
@@ -71,6 +77,10 @@ fn done(result: Result<()>) -> glib::ExitCode {
 
 fn run(open: bool) -> Result<()> {
     let listener = socket::listen()?;
+    // The glass is drawn with OpenGL, which GTK's default, Vulkan, has to import.
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        std::env::set_var("GSK_RENDERER", "gl");
+    }
     gtk4::init()?;
     if !gtk4_layer_shell::is_supported() {
         return Err("the compositor lacks wlr-layer-shell".into());
@@ -100,6 +110,5 @@ fn run(open: bool) -> Result<()> {
     }
     main.run();
     socket::remove();
-    deck.close();
     Ok(())
 }

@@ -40,7 +40,7 @@ tools, as the example does, since that text can come from strangers.
 ## shades-deck: a glassy overlay
 
 Open windows by workspace, clipboard history with an editor, news, clock and
-weather, and switches for the wallpaper, with vim's keys. Needs GTK 4 and
+weather, and a control panel for the wallpaper, with vim's keys. Needs GTK 4 and
 `gtk4-layer-shell`; also uses `wl-clipboard` and `curl`. The windows card needs
 Hyprland 0.53 or later.
 
@@ -55,8 +55,15 @@ come from a file of GTK `@define-color` lines, and `~/.config/shades/deck.css`
 overrides anything in `deck/src/style.css`. For the glass, let Hyprland blur it:
 
 ```lua
-hl.layer_rule({ name = "deck", match = { namespace = "^shades-deck$" }, blur = true, ignore_alpha = 0.6 })
+hl.layer_rule({ name = "deck", match = { namespace = "^shades-deck$" }, blur = true, ignore_alpha = 0.6, no_anim = true })
 ```
+
+`no_anim` leaves the cards to fly in by themselves, without a fade over it.
+
+`h j k l`, `Tab`, the number keys and the pointer move the focus. `/` searches the
+card in focus, loosely: letters in order, words in any order. `Enter` keeps what was
+found, `n` and `N` go through it, and `Esc` drops it. A card is a type that
+implements `Card` (`deck/src/card.rs`), which is also where it takes part in search.
 
 It fetches the feeds (by default from Google News) and the weather (from
 open-meteo.com, for `place`, or else your time zone's main city) when opened, and

@@ -9,8 +9,10 @@ use gtk4::{gio, glib};
 use serde::Deserialize;
 
 use crate::config::{Config, Units};
-use crate::deck::{card, label};
-use crate::net;
+use crate::card::{label, Card, Frame, Items};
+use crate::digits::Digits;
+use crate::query::Query;
+use crate::{net, settings};
 
 const STALE: Duration = Duration::from_secs(900);
 
@@ -37,8 +39,8 @@ struct Daily {
 }
 
 pub struct Clock {
-    pub root: gtk4::Box,
-    time: gtk4::Label,
+    frame: Frame,
+    time: Digits,
     date: gtk4::Label,
     sky: gtk4::Label,
     details: gtk4::Label,
@@ -53,24 +55,25 @@ pub struct Clock {
 
 impl Clock {
     pub fn new(config: &Config) -> Rc<Self> {
-        let root = card("clock", "");
-        let (time, date) = (label("", "time"), label("", "date"));
+        let frame = Frame::new("clock", "CLOCK");
+        let (time, date) = (Digits::new(), label("", "date"));
         let (sky, details) = (label("", "sky"), label("", "dim"));
-        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 20);
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 24);
         let (left, right) =
-            (gtk4::Box::new(gtk4::Orientation::Vertical, 0), gtk4::Box::new(gtk4::Orientation::Vertical, 4));
+            (gtk4::Box::new(gtk4::Orientation::Vertical, 8), gtk4::Box::new(gtk4::Orientation::Vertical, 4));
         right.set_valign(gtk4::Align::Center);
         right.set_hexpand(true);
         details.set_ellipsize(gtk4::pango::EllipsizeMode::None);
         details.set_wrap(true);
-        for (to, what) in [(&left, &time), (&left, &date), (&right, &sky), (&right, &details)] {
-            to.append(what);
-        }
+        left.append(&time);
+        left.append(&date);
+        right.append(&sky);
+        right.append(&details);
         row.append(&left);
         row.append(&right);
-        root.append(&row);
+        frame.root.append(&row);
         Rc::new(Clock {
-            root,
+            frame,
             time,
             date,
             sky,
@@ -86,7 +89,7 @@ impl Clock {
     }
 
     /// Keeps the time right while the deck is open.
-    pub fn start(self: &Rc<Self>) {
+    fn start(self: &Rc<Self>) {
         self.show();
         let me = Rc::downgrade(self);
         let id = glib::timeout_add_seconds_local(1, move || match me.upgrade() {
@@ -101,27 +104,22 @@ impl Clock {
         }
     }
 
-    pub fn stop(&self) {
-        if let Some(id) = self.tick.take() {
-            id.remove();
-        }
-    }
-
     fn show(&self) {
         let Ok(now) = glib::DateTime::now_local() else { return };
-        for (label, format) in [(&self.time, self.hours), (&self.date, "%A, %-d %B")] {
-            if let Ok(text) = now.format(format) {
-                label.set_text(&text);
-            }
+        if let Ok(text) = now.format(self.hours) {
+            self.time.set_text(&text);
+        }
+        if let Ok(text) = now.format("%A, %-d %B") {
+            self.date.set_text(&text);
         }
     }
 
     /// Fetches the weather if it is stale. `sun` is where `shades` takes us to be.
-    pub fn refresh(self: &Rc<Self>, force: bool, sun: Option<(f64, f64)>) {
+    fn fetch(self: &Rc<Self>, force: bool, sun: impl FnOnce() -> Option<(f64, f64)>) {
         if !self.weather || (!force && self.asked.get().is_some_and(|t| t.elapsed() < STALE)) {
             return;
         }
-        let Some((lat, lon)) = self.place.or(sun) else {
+        let Some((lat, lon)) = self.place.or_else(sun) else {
             self.details.set_text("For the weather, set place in deck.toml");
             return;
         };
@@ -163,6 +161,30 @@ impl Clock {
                 }
             }
         });
+    }
+}
+
+impl Card for Clock {
+    fn frame(&self) -> &Frame {
+        &self.frame
+    }
+
+    fn load(self: Rc<Self>) {
+        self.start();
+    }
+
+    fn draw(self: Rc<Self>, _: &Items, _: &Query) -> usize {
+        0
+    }
+
+    fn refresh(self: Rc<Self>, force: bool, _: Rc<dyn Fn()>) {
+        self.fetch(force, || settings::ask("status").ok().and_then(|s| s.place));
+    }
+
+    fn closed(&self) {
+        if let Some(id) = self.tick.take() {
+            id.remove();
+        }
     }
 }
 
